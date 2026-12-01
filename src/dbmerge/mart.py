@@ -38,7 +38,8 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from .dbmerge import IncorrectParameter, LeaseOptions, logger
-from .lease import Lease, LeaseHandle, LeaseBusy, _mart_lease_options, _DEFAULT_LEASE_OPTIONS
+from .lease import (Lease, LeaseHandle, LeaseBusy, MART_LEASE_PREFIX, _mart_lease_options,
+                    _DEFAULT_LEASE_OPTIONS)
 from .tracking import MergeTracker
 from ._validation import validate_interval
 
@@ -158,34 +159,77 @@ class MartContext:
 
 
 def _mart_lease_label(destination: tuple[str | None, str]) -> str:
-    # Escape separators within components, including a literal "lease:" at the start.
-    # Such a label must never look like a reserved key to an ordinary Lease reader.
+    # Escape separators in the in-memory name used by handles and logs.
     return '.'.join(part.replace('\\', '\\\\').replace('.', '\\.').replace(':', '\\:')
                     for part in destination if part is not None)
 
 
 class _MartLease(Lease):
-    """A mart-scoped lease; the human-readable label is not its SQL identity."""
+    """A lease identified by destination and phase; its ID fences each acquisition."""
+
+    _token_column = 'id'
+    _registration_id = MART_LEASE_PREFIX + 'registration'
 
     def __init__(self, *args, destination: tuple[str | None, str], **kwargs):
         super().__init__(*args, **kwargs)
         self._destination = destination
 
-    @staticmethod
-    def key(name: str) -> str:
-        if len(name) <= 255:
-            return name
-        label, _, phase = name.rpartition(':')
-        return label[:255 - len(phase) - 4] + '...:' + phase
+    def _row_metadata(self, name: str):
+        schema, table_name = self._destination
+        return dict(table_name=table_name, schema=schema, scope=name.rsplit(':', 1)[-1])
 
-    def _row_id(self, name: str) -> str:
-        phase = name.rsplit(':', 1)[-1]
-        identity = json.dumps((*self._destination, phase))
-        return 'mart-lease:' + hashlib.sha256(identity.encode()).hexdigest()[:53]
+    def _acquisition_values(self, name: str, token: str):
+        return {**self._row_metadata(name), **super()._acquisition_values(name, token)}
+
+    def _identity_hash(self, name: str) -> str:
+        identity = json.dumps((*self._destination, name.rsplit(':', 1)[-1]))
+        return hashlib.sha256(identity.encode()).hexdigest()
+
+    def _legacy_id(self, name: str) -> str:
+        return MART_LEASE_PREFIX + self._identity_hash(name)[:53]
+
+    def _id_prefix(self, name: str) -> str:
+        # Preserve case-sensitive identities even on case-insensitive tracking stores.
+        return MART_LEASE_PREFIX + self._identity_hash(name)[:20] + ':'
+
+    def _new_token(self, name: str) -> str:
+        return self._id_prefix(name) + super()._new_token(name)
 
     def _row_condition(self, name: str):
         t = self.table
-        return (t.c.id == self._row_id(name)) & (t.c.row_kind == 'lease')
+        schema, table_name = self._destination
+        return (t.c.row_kind == 'lease') & or_(t.c.id == self._legacy_id(name), and_(
+            t.c.table_name == table_name, t.c.schema == schema, t.c.scope == name.rsplit(':', 1)[-1],
+            t.c.id.startswith(self._id_prefix(name), autoescape=True)))
+
+    def ensure(self, name: str) -> None:
+        t = self.table
+        condition = self._row_condition(name)
+        metadata = self._row_metadata(name)
+        with self.engine.connect() as conn:
+            row = conn.execute(select(t.c.id, t.c.owner, t.c.scope).where(condition)).first()
+            if row is not None:
+                # Normalize a free legacy row without interfering with an active old worker.
+                if row.id == self._legacy_id(name) and row.owner is None and row.scope != metadata['scope']:
+                    conn.execute(update(t).where(t.c.id == row.id, t.c.row_kind == 'lease',
+                        t.c.owner.is_(None)).values(**metadata))
+                    conn.commit()
+                return
+            if conn.scalar(select(t.c.id).where(t.c.id == self._registration_id)) is None:
+                try:
+                    conn.execute(insert(t).values(id=self._registration_id, row_kind='lease_guard',
+                        table_name=self._registration_id, started_at=func.now(), heartbeat_at=func.now()))
+                    conn.commit()
+                except IntegrityError:
+                    conn.rollback()
+
+        # The ID can rotate, so it cannot enforce uniqueness during registration. Serialize
+        # creation only; take the guard before reading the leases in this transaction.
+        with self.engine.begin() as conn:
+            conn.execute(update(t).where(t.c.id == self._registration_id).values(heartbeat_at=func.now()))
+            if conn.scalar(select(t.c.id).where(condition)) is None:
+                conn.execute(insert(t).values(id=self._new_token(name), row_kind='lease', owner=None,
+                    started_at=func.now(), heartbeat_at=func.now(), **metadata))
 
 
 class MartLoop:

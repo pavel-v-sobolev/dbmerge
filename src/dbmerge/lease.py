@@ -1,8 +1,9 @@
 """A named lease stored in the tracking table: one process owns a key at a time.
 
 The lease reuses the tracking table instead of adding another system table. Ordinary leases are
-addressed by their reserved ``lease:<name>`` in ``table_name``; mart leases use their primary key
-and store a readable name in ``table_name``. For either kind, "free" is ``owner IS NULL``, "held"
+addressed by their reserved ``lease:<name>`` in ``table_name``; mart leases use the destination
+and phase in ``schema``, ``table_name`` and ``scope`` and rotate their ID on acquisition. For either kind,
+"free" is ``owner IS NULL``, "held"
 is ``owner`` set with a fresh ``heartbeat_at``, and ``finished_at`` stays NULL.
 
 Acquisition is a nonreentrant conditional UPDATE: the row must be free or have
@@ -33,6 +34,7 @@ LEASE_HEARTBEAT_RETRY_PERIOD = 5.0
 LEASE_JOIN_TIMEOUT = 30.0
 
 LEASE_PREFIX = "lease:"
+MART_LEASE_PREFIX = "mart-lease:"
 _DEFAULT_LEASE_OPTIONS = object()
 
 
@@ -74,7 +76,7 @@ class LeaseHandle:
         now = _coerce_datetime(conn.scalar(select(_now_expr(lease.engine))))
         result = conn.execute(update(t).where(
             lease._row_condition(self.name), t.c.owner == lease.owner,
-            t.c.scope == self.token,
+            lease._token_condition(self.token),
             t.c.heartbeat_at >= now - timedelta(seconds=lease.ttl)).values(heartbeat_at=now))
         if not result.rowcount:
             raise LeaseLost('Lease lost before committing mart progress')
@@ -108,6 +110,8 @@ def _mart_lease_options(lease_options, lease_handle, tracker):
 class Lease:
     """Owns a set of named keys with a heartbeat, in the tracking table."""
 
+    _token_column = 'scope'
+
     def __init__(self, engine: Engine, table, owner: str, *,
                  period: float = LEASE_HEARTBEAT_PERIOD,
                  ttl: float = LEASE_TTL,
@@ -140,25 +144,39 @@ class Lease:
         return key if len(key) <= 64 else LEASE_PREFIX + hashlib.sha256(key.encode()).hexdigest()[:58]
 
     def _row_condition(self, name: str):
-        return self.table.c.table_name == self.key(name)
+        t = self.table
+        return (t.c.table_name == self.key(name)) & ~t.c.id.startswith(MART_LEASE_PREFIX, autoescape=True)
+
+    def _row_metadata(self, name: str):
+        return {'table_name': self.key(name)}
+
+    def _token_condition(self, token: str | None):
+        return self.table.c[self._token_column] == token
+
+    def _acquisition_values(self, name: str, token: str):
+        return {self._token_column: token}
+
+    def _new_token(self, name: str) -> str:
+        return uuid.uuid4().hex
 
     def ensure(self, name: str) -> None:
         """Create the lease row for a name if it does not exist yet. Idempotent."""
-        key = self.key(name)
-        t = self.table
         with self.engine.connect() as conn:
-            if len(key) > 64 and conn.scalar(select(t.c.id).where(self._row_condition(name))) is not None:
+            if len(self.key(name)) > 64 and conn.scalar(
+                    select(self.table.c.id).where(self._row_condition(name))) is not None:
                 # A pre-upgrade row may use the truncated ID. Reuse it, even while held.
                 return
-            try:
-                conn.execute(insert(t).values(
-                    id=self._row_id(name), row_kind="lease", owner=None, table_name=key,
-                    started_at=func.now(), heartbeat_at=func.now()))
-                conn.commit()
-            except IntegrityError:
-                # Another process created it first. Roll the failed INSERT back: on PostgreSQL the
-                # transaction is now aborted, and the connection must not be returned in that state.
-                conn.rollback()
+            self._insert_row(conn, name)
+
+    def _insert_row(self, conn, name: str) -> None:
+        try:
+            conn.execute(insert(self.table).values(
+                id=self._row_id(name), row_kind="lease", owner=None,
+                started_at=func.now(), heartbeat_at=func.now(), **self._row_metadata(name)))
+            conn.commit()
+        except IntegrityError:
+            # Another process created it first. Roll back the failed INSERT before reusing conn.
+            conn.rollback()
 
     def acquire(self, name: str) -> bool:
         """Nonreentrant acquisition. Use renew() explicitly to extend an existing hold."""
@@ -168,13 +186,13 @@ class Lease:
             if name in self._held:
                 return False
             t = self.table
-            token = uuid.uuid4().hex
+            token = self._new_token(name)
             with self.engine.begin() as conn:
                 now = _coerce_datetime(conn.scalar(select(_now_expr(self.engine))))
                 result = conn.execute(update(t).where(
                     self._row_condition(name),
                     or_(t.c.owner.is_(None), t.c.heartbeat_at < now - timedelta(seconds=self.ttl)))
-                    .values(owner=self.owner, heartbeat_at=now, scope=token))
+                    .values(owner=self.owner, heartbeat_at=now, **self._acquisition_values(name, token)))
             if result.rowcount:
                 self._held.add(name)
                 self._tokens[name] = token
@@ -201,7 +219,7 @@ class Lease:
                 now = _coerce_datetime(conn.scalar(select(_now_expr(self.heartbeat_engine))))
                 result = conn.execute(update(t).where(
                     self._row_condition(name), t.c.owner == self.owner,
-                    t.c.scope == self._tokens.get(name),
+                    self._token_condition(self._tokens.get(name)),
                     t.c.heartbeat_at >= now - timedelta(seconds=self.ttl))
                     .values(heartbeat_at=now))
             if not result.rowcount:
@@ -219,7 +237,7 @@ class Lease:
         with self.engine.begin() as conn:
             # Free = owner IS NULL; heartbeat_at stays (it is NOT NULL) and no longer matters.
             conn.execute(update(t)
-                         .where(self._row_condition(name), t.c.owner == self.owner, t.c.scope == token)
+                         .where(self._row_condition(name), t.c.owner == self.owner, self._token_condition(token))
                          .values(owner=None))
 
     def still_mine(self, name: str, *, token: str | None = None) -> bool:
@@ -239,7 +257,7 @@ class Lease:
             found = conn.scalar(
                 select(t.c.id).where(self._row_condition(name),
                                      t.c.owner == self.owner,
-                                     t.c.scope == token,
+                                      self._token_condition(token),
                                      t.c.heartbeat_at >= cutoff))
         return found is not None
 
@@ -261,7 +279,7 @@ class Lease:
             cutoff = now - timedelta(seconds=self.ttl)
         t = self.table
         return exists().where(self._row_condition(name), t.c.owner == self.owner,
-                              t.c.scope == (token or self._tokens.get(name)),
+                              self._token_condition(token or self._tokens.get(name)),
                               t.c.heartbeat_at >= cutoff)
 
     # ------------------------------------------------------------------ heartbeat

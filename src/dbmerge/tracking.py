@@ -802,10 +802,9 @@ class MergeTracker:
 
     def _lease_owner(self, name):
         """The current holder of a lease key, for diagnostics."""
-        key = self._get_lease().key(name)
         with self.engine.connect() as conn:
             return conn.scalar(select(self.table.c.owner)
-                               .where(self.table.c.table_name == key))
+                               .where(self._get_lease()._row_condition(name)))
 
     def _release_lease(self, name) -> None:
         self._get_lease().release(name)

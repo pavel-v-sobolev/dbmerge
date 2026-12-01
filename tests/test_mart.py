@@ -244,7 +244,7 @@ def test_lease_loss_does_not_commit_watermark(engine, tracker):
     def process_changes(ctx):
         with engine.begin() as conn:
             conn.execute(update(tracker.table).where(
-                tracker.table.c.id == loop._lease._row_id(loop.name)).values(owner="successor"))
+                tracker.table.c.id == ctx.lease_handle.token).values(owner="successor"))
 
     loop = MartLoop(engine, tracker, destination, ["source"], process_changes)
     try:
@@ -670,27 +670,112 @@ def test_default_lease_is_destination_scoped(engine, tracker):
         other.close()
 
 
-@pytest.mark.parametrize('destination, qualified_name', [
-    ((None, 'daily_sales'), 'daily_sales'),
-    (('sales', 'daily_sales'), 'sales.daily_sales'),
+@pytest.mark.parametrize('destination', [
+    (None, 'daily_sales'),
+    'sales.daily_sales',
+    ('sales.eu', r'daily.sales:raw\v1'),
 ])
-def test_mart_lease_names_in_tracking_table(engine, tracker, destination, qualified_name):
+def test_mart_lease_fields_in_tracking_table(engine, tracker, destination):
     from sqlalchemy import select
 
-    loop = MartLoop(engine, tracker, destination, ['orders'], lambda ctx: None,
-                    setup=lambda ctx: None)
+    def process(ctx):
+        t = tracker.table
+        schema, name = ctx.destination
+        with engine.connect() as conn:
+            row = conn.execute(select(t.c.schema, t.c.table_name, t.c.scope, t.c.id)
+                               .where(t.c.row_kind == 'lease', t.c.owner.is_not(None))).one()
+        assert row == (schema, name, 'rebuild', ctx.lease_handle.token)
+
+    loop = MartLoop(engine, tracker, destination, ['orders'], process, setup=lambda ctx: None)
     try:
         assert loop.run_if_pending()
         t = tracker.table
         with engine.connect() as conn:
-            rows = conn.execute(select(t.c.id, t.c.table_name, t.c.owner)
+            rows = conn.execute(select(t.c.id, t.c.schema, t.c.table_name, t.c.scope, t.c.owner)
                                 .where(t.c.row_kind == 'lease')).all()
-        assert {row.table_name for row in rows} == {
-            f'{qualified_name}:{phase}' for phase in ('rebuild', 'changes', 'setup')}
+        assert {(row.schema, row.table_name, row.scope) for row in rows} == {
+            (*loop.destination, phase) for phase in ('rebuild', 'changes', 'setup')}
         assert len({row.id for row in rows}) == 3
         assert all(row.owner is None for row in rows)
     finally:
         loop.close()
+
+
+def test_legacy_mart_lease_is_normalized_without_interrupting_its_owner(engine, tracker):
+    from sqlalchemy import select, update
+    from dbmerge import LeaseLost
+
+    loop = MartLoop(engine, tracker, 'sales.daily_sales', ['orders'], lambda ctx: None)
+    lease, name = loop._lease, loop.name
+    t = tracker.table
+    legacy_id = lease._legacy_id(name)
+    condition = t.c.id == legacy_id
+    try:
+        # Simulate the row left by a worker that used scope as its acquisition token.
+        with engine.begin() as conn:
+            conn.execute(update(t).where(lease._row_condition(name)).values(
+                id=legacy_id, table_name='sales.daily_sales:rebuild', schema=None,
+                scope='a' * 32, owner='old-worker'))
+            legacy = conn.execute(select(t).where(condition)).one()
+        lease.ensure(name)
+        assert not lease.acquire(name)
+        with engine.begin() as conn:
+            assert conn.execute(select(t).where(condition)).one() == legacy
+            conn.execute(update(t).where(condition).values(owner=None))
+
+        lease.ensure(name)
+        with engine.connect() as conn:
+            assert conn.execute(select(t.c.schema, t.c.table_name, t.c.scope)
+                                .where(condition)).one() == ('sales', 'daily_sales', 'rebuild')
+        assert lease.acquire(name)
+        old_handle = lease.handle(name)
+        assert old_handle.token != legacy_id
+        lease.release(name)
+        assert lease.acquire(name)
+        new_handle = lease.handle(name)
+        assert old_handle.token != new_handle.token
+        with pytest.raises(LeaseLost):
+            old_handle.check()
+        with engine.connect() as conn:
+            assert conn.scalar(select(t.c.id).where(lease._row_condition(name))) == new_handle.token
+            assert conn.scalar(select(1).where(old_handle.sql_condition())) is None
+        with pytest.raises(LeaseLost), engine.begin() as conn:
+            old_handle.guard_progress(conn)
+        new_handle.check()
+    finally:
+        loop.close()
+
+
+def test_parallel_mart_registration_creates_one_lease_per_phase(engine, tracker):
+    from concurrent.futures import ThreadPoolExecutor
+    from sqlalchemy import select
+
+    # Precreate mart state so the race is on lease registration, not on schema DDL.
+    destination = ('sales', 'daily_sales')
+    idle = MartLoop(engine, tracker, destination, ['orders'], lambda ctx: None, lease_options=None)
+    idle.close()
+    start = threading.Barrier(4)
+    attempted = threading.Barrier(4)
+
+    def run():
+        start.wait(timeout=10)
+        loop = MartLoop(engine, tracker, destination, ['orders'], lambda ctx: None)
+        try:
+            acquired = loop._lease.acquire(loop.name)
+            # Keep the winner's lease held until all peers have attempted acquisition.
+            attempted.wait(timeout=10)
+            return acquired
+        finally:
+            loop.close()
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [executor.submit(run) for _ in range(4)]
+        assert sum(future.result(timeout=25) for future in futures) == 1
+    t = tracker.table
+    with engine.connect() as conn:
+        rows = conn.execute(select(t.c.schema, t.c.table_name, t.c.scope)
+                            .where(t.c.row_kind == 'lease')).all()
+    assert sorted(rows) == [('sales', 'daily_sales', 'changes'), ('sales', 'daily_sales', 'rebuild')]
 
 
 def test_mart_lease_does_not_acquire_an_operation_row_with_the_same_name(engine, tracker):
@@ -699,7 +784,7 @@ def test_mart_lease_does_not_acquire_an_operation_row_with_the_same_name(engine,
     from sqlalchemy import select, update
 
     t = tracker.table
-    label = 'daily_sales:rebuild'
+    label = 'daily_sales'
     # Prevent a pending operation heartbeat from racing the deliberate backdate below.
     with patch.object(MergeTracker, '_ensure_heartbeat'):
         tracker.exec(lambda: False, destination=label)
@@ -726,7 +811,7 @@ def test_mart_lease_does_not_acquire_an_operation_row_with_the_same_name(engine,
         loop.close()
 
 
-def test_mart_leases_with_truncated_equal_labels_have_distinct_ids(engine, tracker):
+def test_mart_leases_store_long_destinations_without_truncation(engine, tracker):
     from sqlalchemy import select
 
     # Each component fits in dbmerge_marts; the qualified label does not fit in the journal.
@@ -741,13 +826,12 @@ def test_mart_leases_with_truncated_equal_labels_have_distinct_ids(engine, track
         assert second._lease.still_mine(second.name)
         t = tracker.table
         with engine.connect() as conn:
-            rows = conn.execute(select(t.c.id, t.c.table_name).where(
+            rows = conn.execute(select(t.c.id, t.c.schema, t.c.table_name, t.c.scope).where(
                 t.c.row_kind == 'lease', t.c.owner.is_not(None))).all()
         assert len(rows) == 2
         assert rows[0].id != rows[1].id
-        assert rows[0].table_name == rows[1].table_name
-        assert rows[0].table_name.endswith('...:rebuild')
-        assert len(rows[0].table_name) == 255
+        assert {(row.schema, row.table_name, row.scope) for row in rows} == {
+            (schema, prefix + 'x', 'rebuild'), (schema, prefix + 'y', 'rebuild')}
     finally:
         first.close()
         second.close()

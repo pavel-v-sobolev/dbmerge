@@ -408,12 +408,12 @@ change and watermark rows are kept independently.
 
 | Field | Type / constraint | Meaning |
 |---|---|---|
-| `id` | `String(64)`, PK | Internal unique row identifier. Operation rows receive individual IDs; change, watermark and lease rows use stable IDs derived from their identity. Do not use it as a time or ordering key. |
-| `row_kind` | `String(16)`, NULL | Row purpose: `operation`, `change`, `watermark` or `lease` (see below). `NULL` is supported for legacy rows. |
+| `id` | `String(64)`, PK | Internal unique row identifier. A mart lease gets a fresh ID on every successful acquisition. Do not use it as a time or ordering key. |
+| `row_kind` | `String(16)`, NULL | Row purpose: `operation`, `change`, `watermark`, `lease` or `lease_guard` (see below). `NULL` is supported for legacy rows. |
 | `owner` | `String(255)`, NULL | Tracker/process owner identifier for operation and newly created watermark rows; current holder for leases. A lease with `owner IS NULL` is free. Change rows do not need an owner. |
-| `table_name` | `String(255)`, NOT NULL | Source/destination table name or logical destination identifier. Mart leases show the destination and phase, e.g. `sales.daily_sales:rebuild`; standalone and legacy leases keep their `lease:`-prefixed key. |
-| `schema` | `String(255)`, NULL | Schema of the tracked source/destination. Together with `table_name`, identifies it within the tracker. No schema is normally stored as `""` (Oracle stores this as `NULL`); lease rows do not use this column. |
-| `scope` | `String(255)`, NULL | Operation category, such as `changes` or `rebuild`; change signals are also separated by scope. `NULL` means no category. On lease rows, instead holds a unique token for the current acquisition, preventing an old holder from renewing or releasing a newer acquisition. |
+| `table_name` | `String(255)`, NOT NULL | Source/destination table name or logical destination identifier. Mart leases store only the destination name, without schema or phase. Standalone leases keep their `lease:`-prefixed key. |
+| `schema` | `String(255)`, NULL | Schema of the tracked source/destination, including for mart leases. No schema is normally stored as `""` for operations (Oracle stores this as `NULL`) and as `NULL` for mart leases. |
+| `scope` | `String(255)`, NULL | Operation category, such as `changes` or `rebuild`; change signals are also separated by scope. On mart leases this is the phase (`setup`, `changes` or `rebuild`); standalone leases retain their acquisition token here. |
 | `changed_at` | `DateTime(timezone=True)`, NULL | Durable, monotonically advancing change timestamp on `change` rows. Published when an operation changes data or is recovered as abandoned. Remains available even after the corresponding operation row is replaced. `NULL` means no published signal (or a reset signal). |
 | `started_at` | `DateTime(timezone=True)`, NOT NULL | Operation start time. For change, watermark and lease rows, the time the service row was created, not the start of every subsequent update/acquisition. |
 | `finished_at` | `DateTime(timezone=True)`, NULL | Operation completion or abandoned-operation recovery time. `NULL` on an operation means it has not finished. Watermark rows set this on creation; change and lease rows leave it unset. |
@@ -426,13 +426,15 @@ change and watermark rows are kept independently.
 | `operation` | Tracks a running/completed operation, its heartbeat and result. Several unfinished operations may coexist; only the latest finished operation row is retained per destination. |
 | `change` | One durable change signal per `(schema, table_name, scope)`. Updating `changed_at` preserves real changes across later no-op operations. |
 | `watermark` | Independent consumer progress per `(schema, table_name)`. Updated only after successful processing, separately from operation-row retention. |
-| `lease` | Reusable coordination row for a named lock. Ownership is determined by `owner`, the acquisition token in `scope`, and a fresh `heartbeat_at`. |
+| `lease` | Reusable coordination row for a named lock. Ownership is determined by `owner`, the acquisition ID (`id` for marts, `scope` for standalone leases), and a fresh `heartbeat_at`. |
+| `lease_guard` | One internal row per journal. Serializes first-time registration of mart lease rows so concurrent startups cannot create duplicate leases. |
 | `NULL` | Legacy format: treated as an operation unless its reserved `lease:` name identifies a legacy lease. |
-
-New mart leases are located by their stable `id`, derived from the destination schema, name,
-and phase (`setup`, `changes` or `rebuild`). The displayed `table_name` omits the schema when
-none was supplied, escapes literal `\`, `.` and `:` within identifiers with a backslash, and
-shortens overlong labels while preserving the phase suffix. It is not a unique identifier.
+Mart leases are identified by `(schema, table_name, scope)`. For example, the `sales.daily_sales`
+rebuild stores `schema = 'sales'`, `table_name = 'daily_sales'` and `scope = 'rebuild'`. A fresh
+`id` prevents a stale handle from renewing, releasing or saving progress under a newer acquisition.
+Legacy rows are reused and normalized on registration while free or upon acquisition.
+Stop old mart workers before upgrading: old versions that use fixed IDs must not register leases
+in the same journal once new workers rotate IDs.
 Filter by `row_kind = 'lease'`, not by a name prefix, to list all lease rows.
 
 ### `dbmerge_marts`
