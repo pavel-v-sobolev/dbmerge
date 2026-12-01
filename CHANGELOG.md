@@ -4,6 +4,21 @@ All notable changes to DBMerge. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## [2.8.0] - 2026-12-01
+
+### Changed
+- **Tracking and marts (beta):** mart lease rows store the destination in `schema` and
+  `table_name` and the phase (`setup`, `changes` or `rebuild`) in `scope`. Each successful
+  acquisition gets a fresh `id`, so stale handles cannot renew, release or save progress
+  under a newer acquisition. Standalone lease keys are unchanged.
+- **Upgrade:** stop old mart workers and let their passes finish before starting 2.8.0
+  workers on the same journal. Legacy 2.7.1/2.7.2 mart lease rows are reused and normalized
+  automatically; no new columns or migration of watermarks or rebuild state are required.
+
+### Tests
+- Cover parallel lease registration, legacy row reuse, stale-handle rejection, and
+  preservation of long destinations and literal separators in identifiers.
+
 ## [2.7.2] - 2026-11-27
 
 ### Fixed

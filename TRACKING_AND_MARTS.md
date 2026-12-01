@@ -560,10 +560,12 @@ This is a breaking API change:
 
 Every loop creates its own lease by default. A borrowed handle remains caller-owned:
 closing the loop neither releases that acquisition nor stops its heartbeat.
-When upgrading from DBMerge 2.7.0, stop all old mart workers and wait for their passes to finish
-before starting new mart workers on the same journal. The two versions use different lease rows
-and do not coordinate with each other. No schema change or progress migration is needed. Existing
-watermarks, rebuild state and old `lease:mart:…` rows are left intact. Standalone lease keys do not change.
+When upgrading to DBMerge 2.8.0, stop all old mart workers and wait for their passes to finish
+before starting new workers on the same journal. Workers on 2.7.1 or 2.7.2 use fixed lease IDs
+and cannot coordinate with workers that rotate IDs. Their existing lease rows are normalized
+automatically. The older `lease:mart:…` rows from 2.7.0 are left intact and are not reused.
+No new columns or progress migration are needed. Watermarks, rebuild state and standalone
+lease keys are preserved.
 
 The handler run methods close their loop, not the supplied tracker. For a ClickHouse
 destination, construct the tracker on PostgreSQL. To supply a lease, use
