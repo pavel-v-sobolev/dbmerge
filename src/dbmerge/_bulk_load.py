@@ -48,7 +48,8 @@ def loader_for(merge: DBMerge):
         warn_without_pyarrow(merge.dialect_name)
 
     elif merge.dialect_name == 'mssql' and merge.conn.dialect.driver == 'mssqlpython':
-        # This native loader opens a second connection; borrowed sessions must stay on con.
+        # A borrowed SQL Server connection can be used without an outer transaction, but
+        # the native loader still opens a second session instead of loading through con.
         if not merge._borrowed_connection:
             return _mssql_python_bulkcopy
 

@@ -1,6 +1,7 @@
 import pandas as pd
 import polars as pl
 import numpy as np
+from contextlib import nullcontext
 from datetime import date, datetime, timezone, timedelta
 import time
 import os
@@ -12,7 +13,7 @@ import decimal
 import pytest
 import logging
 
-from sqlalchemy import create_engine, text, select, schema, func, exists, and_, or_, cast, type_coerce, case, inspect
+from sqlalchemy import create_engine, text, select, schema, func, exists, and_, or_, cast, type_coerce, case, inspect, event
 from sqlalchemy import Table, MetaData, Column, String, Date, DateTime, Integer, Numeric, Double, JSON, Uuid, StaticPool, Computed
 from sqlalchemy import types
 from sqlalchemy.engine import make_url
@@ -20,7 +21,7 @@ from sqlalchemy.exc import NoSuchModuleError, DBAPIError
 
 from sample_data_in_sqlite import get_data, get_modified_data
 import urllib
-from dbmerge import dbmerge, drop_table_if_exists, format_ms
+from dbmerge import DBMerge, dbmerge, drop_table_if_exists, format_ms
 from dbmerge.duckdb import read_table as read_duckdb_table
 # Through the module: the constants live only there (the exceptions are in the package root as well).
 from dbmerge.dbmerge import (IncorrectParameter, IncorrectDataError, NoKeyError,
@@ -146,6 +147,121 @@ def _drop_coordinate_table(engine, name, schema=None):
     # CockroachDB executes DROP in a transaction of its own.
     if inspect(engine).has_table(name, schema):
         Table(name, MetaData(), schema=schema).drop(engine, checkfirst=False)
+
+
+@pytest.mark.parametrize('engine_name', list(engines))
+@pytest.mark.parametrize('borrowed', [False, True], ids=['con-engine', 'con-idle-connection'])
+def test_con_managed_transaction_smoke(engine_name, borrowed, monkeypatch):
+    engine = make_engine(engine_name)
+    name = 'con_' + uuid.uuid4().hex[:12]
+    target_schema = None if engine.dialect.name == 'sqlite' else 'target'
+    try:
+        if borrowed and engine.dialect.name == 'mssql' and engine.dialect.driver == 'mssqlpython':
+            from dbmerge import _bulk_load
+
+            def unexpected_bulk_copy(*args, **kwargs):
+                pytest.fail('A borrowed connection must not use bulk copy on another session')
+
+            monkeypatch.setattr(_bulk_load, '_mssql_python_bulkcopy', unexpected_bulk_copy)
+
+        with (engine.connect() if borrowed else nullcontext(engine)) as con:
+            if borrowed:
+                assert not con.in_transaction()
+            with DBMerge(con=con, table_name=name, schema=target_schema,
+                         key=['id'], data=[{'id': 1, 'qty': 10}]) as merge:
+                if borrowed:
+                    assert merge.conn is con
+                assert merge.exec().inserted_row_count == 1
+            if borrowed:
+                assert not con.closed and not con.in_transaction()
+            else:
+                assert merge.conn.closed
+
+        table = merge.table
+        stmt = _final_on_clickhouse(engine, select(table.c.id, table.c.qty), table)
+        with engine.connect() as conn:
+            assert conn.execute(stmt).all() == [(1, 10)]
+    finally:
+        _drop_coordinate_table(engine, name, target_schema)
+
+
+_EXTERNAL_CON_DIALECTS = ('postgresql', 'sqlite')
+
+
+@pytest.mark.parametrize('engine_name', [name for name, url in engines.items()
+                                        if make_url(url).get_backend_name() not in _EXTERNAL_CON_DIALECTS])
+def test_con_rejects_external_transaction_on_other_dialects_before_sql(engine_name):
+    engine = make_engine(engine_name)
+    statements = []
+
+    @event.listens_for(engine, 'before_cursor_execute')
+    def record_sql(connection, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    with engine.begin() as conn:
+        transaction = conn.get_transaction()
+        statements.clear()
+        with pytest.raises(IncorrectParameter, match='only on PostgreSQL and SQLite'):
+            DBMerge(con=conn, table_name='unused', key=['id'], data=[{'id': 1}])
+        assert statements == []
+        assert conn.get_transaction() is transaction and transaction.is_active
+        assert conn.get_nested_transaction() is None
+
+
+@pytest.mark.parametrize('engine_name', [name for name, url in engines.items()
+                                        if make_url(url).get_backend_name() in _EXTERNAL_CON_DIALECTS])
+def test_con_external_transaction_rejects_target_ddl(engine_name):
+    engine = make_engine(engine_name)
+    target = 'con_' + uuid.uuid4().hex[:12]
+    missing = target + '_missing'
+    ddl = []
+
+    @event.listens_for(engine, 'before_cursor_execute')
+    def record_ddl(connection, cursor, statement, parameters, context, executemany):
+        if re.match(r'^\s*(CREATE|ALTER|DROP|TRUNCATE|RENAME)\b', statement, re.I):
+            ddl.append(statement.strip())
+
+    with engine.connect() as conn:
+        transaction = conn.begin()
+        if engine.dialect.name == 'sqlite' and not conn.connection.dbapi_connection.in_transaction:
+            conn.exec_driver_sql('BEGIN')
+        conn.exec_driver_sql(f'CREATE TEMPORARY TABLE {target} (id INTEGER PRIMARY KEY)')
+        conn.exec_driver_sql(f'INSERT INTO {target} VALUES (1)')
+        assert len(ddl) == 1  # The recorder sees DDL on the borrowed connection.
+        ddl.clear()
+
+        cases = [
+            (dict(table_name=missing, can_create_table=True), [{'id': 2}], 'existing target table'),
+            (dict(table_name=target, can_create_columns=True), [{'id': 2, 'extra': 42}], 'add target columns'),
+        ]
+        if engine.dialect.name == 'postgresql':
+            cases.append((dict(table_name=target, schema=missing, can_create_schemas=True),
+                          [{'id': 2}], 'must exist in an external transaction'))
+
+        for kwargs, data, message in cases:
+            with pytest.raises(IncorrectParameter, match=message):
+                DBMerge(con=conn, key=['id'], data=data, **kwargs)
+            assert ddl == [], 'Target DDL must be rejected before issuing any DDL, even if it would roll back'
+            assert conn.get_transaction() is transaction and transaction.is_active
+            assert conn.get_nested_transaction() is None
+            assert conn.exec_driver_sql(f'SELECT id FROM {target}').scalars().all() == [1]
+
+        # Ignored input columns do not require target DDL. Only staging may be created and dropped.
+        with DBMerge(con=conn, table_name=target, data=[{'id': 2, 'extra': 42}],
+                     can_create_columns=False) as merge:
+            stage = merge.temp_table.name
+            assert merge.exec(bulk_load=False).inserted_row_count == 1
+        assert len(ddl) == 2
+        assert re.match(r'^CREATE TEMPORARY TABLE\b', ddl[0], re.I) and stage in ddl[0]
+        assert re.match(r'^DROP TABLE\b', ddl[1], re.I) and stage in ddl[1]
+
+        assert conn.get_transaction() is transaction and transaction.is_active
+        assert conn.get_nested_transaction() is None
+        assert not inspect(conn).has_table(stage)
+        assert [c['name'] for c in inspect(conn).get_columns(target)] == ['id']
+        assert conn.exec_driver_sql(f'SELECT id FROM {target} ORDER BY id').scalars().all() == [1, 2]
+        transaction.rollback()
+        assert not inspect(conn).has_table(target)
 
 
 @pytest.mark.parametrize('engine_name', list(engines))

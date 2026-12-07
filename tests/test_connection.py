@@ -1,3 +1,4 @@
+import sqlite3
 import uuid
 
 import pytest
@@ -12,7 +13,10 @@ from dbmerge import DBMerge, IncorrectParameter, MergeTracker
 
 @pytest.fixture
 def sqlite_engine(tmp_path):
-    engine = create_engine(f'sqlite:///{tmp_path / "connection.sqlite"}', poolclass=NullPool)
+    connect_args = ({'autocommit': sqlite3.LEGACY_TRANSACTION_CONTROL}
+                    if hasattr(sqlite3, 'LEGACY_TRANSACTION_CONTROL') else {})
+    engine = create_engine(f'sqlite:///{tmp_path / "connection.sqlite"}', poolclass=NullPool,
+                           connect_args=connect_args)
     try:
         yield engine
     finally:
@@ -83,14 +87,104 @@ def test_con_validation(sqlite_engine):
         DBMerge(engine=sqlite_engine, con=sqlite_engine, **kwargs)
     with pytest.raises(IncorrectParameter, match='Engine or Connection'):
         DBMerge(con='sqlite://', **kwargs)
-    with sqlite_engine.connect() as conn:
-        conn.exec_driver_sql('SELECT 1')
-        transaction = conn.get_transaction()
-        with pytest.raises(IncorrectParameter, match='only on PostgreSQL'):
-            DBMerge(con=conn, **kwargs)
-        assert conn.get_transaction() is transaction and transaction.is_active
+    conn = sqlite_engine.connect()
+    conn.close()
     with pytest.raises(IncorrectParameter, match='open, valid'):
         DBMerge(con=conn, **kwargs)
+
+
+@pytest.mark.parametrize('start', ['begin', 'select', 'autocommit'])
+def test_sqlite_external_transaction_rejects_unsafe_modes(sqlite_engine, start):
+    with sqlite_engine.connect() as conn:
+        if start == 'select':
+            conn.exec_driver_sql('SELECT 1')
+        elif start == 'begin':
+            conn.begin()
+        else:
+            conn.execution_options(isolation_level='AUTOCOMMIT')
+            conn.exec_driver_sql('BEGIN')
+        transaction = conn.get_transaction()
+        with pytest.raises(IncorrectParameter, match='AUTOCOMMIT' if start == 'autocommit' else 'actual BEGIN'):
+            DBMerge(con=conn, table_name='target', data=[{'id': 1}])
+        assert conn.get_transaction() is transaction and transaction.is_active
+        assert conn.get_nested_transaction() is None
+        if start == 'autocommit':
+            conn.exec_driver_sql('ROLLBACK')
+
+
+@pytest.mark.parametrize('commit', [False, True])
+def test_sqlite_external_transaction_leaves_commit_to_caller(sqlite_engine, commit):
+    with sqlite_engine.begin() as conn:
+        conn.exec_driver_sql('CREATE TABLE target (id integer PRIMARY KEY)')
+    with sqlite_engine.connect() as conn:
+        conn.exec_driver_sql('BEGIN')
+        transaction = conn.get_transaction()
+        # The merge is the first writer; explicit BEGIN must still enclose its savepoint.
+        with DBMerge(con=conn, table_name='target', data=[{'id': 1}]) as merge:
+            stage = merge.temp_table.name
+            assert merge.conn is conn
+            assert merge.exec().inserted_row_count == 1
+        assert conn.get_transaction() is transaction and transaction.is_active
+        assert conn.get_nested_transaction() is None
+        assert not inspect(conn).has_table(stage)
+        conn.exec_driver_sql('INSERT INTO target VALUES (2)')
+        with sqlite_engine.connect() as other:
+            assert other.exec_driver_sql('SELECT count(*) FROM target').scalar_one() == 0
+        (transaction.commit if commit else transaction.rollback)()
+        assert not conn.closed
+    with sqlite_engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT id FROM target ORDER BY id').scalars().all() == (
+            [1, 2] if commit else [])
+
+
+@pytest.mark.skipif(not hasattr(sqlite3, 'LEGACY_TRANSACTION_CONTROL'), reason='requires Python 3.12+')
+def test_sqlite_external_transaction_with_pep249_transaction_control(tmp_path):
+    engine = create_engine(f'sqlite:///{tmp_path / "pep249.sqlite"}', connect_args={'autocommit': False})
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql('CREATE TABLE target (id integer PRIMARY KEY)')
+        with engine.connect() as conn:
+            with conn.begin() as transaction:
+                with DBMerge(con=conn, table_name='target', data=[{'id': 1}]) as merge:
+                    assert merge.exec().inserted_row_count == 1
+                assert transaction.is_active
+                transaction.rollback()
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql('SELECT count(*) FROM target').scalar_one() == 0
+    finally:
+        engine.dispose()
+
+
+def test_sqlite_external_transaction_rollback_keeps_caller_work(sqlite_engine):
+    with sqlite_engine.begin() as conn:
+        conn.exec_driver_sql('CREATE TABLE target (id integer PRIMARY KEY, qty integer CHECK (qty > 0))')
+    with sqlite_engine.begin() as conn:
+        # In legacy mode, DML opens a real transaction even without an explicit SQL BEGIN.
+        conn.exec_driver_sql('INSERT INTO target VALUES (1, 10)')
+        transaction = conn.get_transaction()
+        with pytest.raises(IncorrectParameter, match='existing target table'):
+            DBMerge(con=conn, table_name='missing', key=['id'], data=[{'id': 1}])
+        with pytest.raises(IncorrectParameter, match='add target columns'):
+            DBMerge(con=conn, table_name='target', data=[{'id': 1, 'extra': 1}])
+        assert not inspect(conn).has_table('missing')
+        assert [c['name'] for c in inspect(conn).get_columns('target')] == ['id', 'qty']
+        assert conn.get_nested_transaction() is None
+
+        with DBMerge(con=conn, table_name='target', data=[{'id': 1, 'qty': 20}]) as merge:
+            stage = merge.temp_table.name
+            assert inspect(conn).has_table(stage)
+        assert not inspect(conn).has_table(stage)
+        assert conn.get_nested_transaction() is None
+
+        with pytest.raises(IntegrityError):
+            with DBMerge(con=conn, table_name='target',
+                         data=[{'id': 1, 'qty': 20}, {'id': 2, 'qty': -1}]) as merge:
+                stage = merge.temp_table.name
+                merge.exec()
+        assert not inspect(conn).has_table(stage)
+        assert conn.get_nested_transaction() is None
+        assert conn.get_transaction() is transaction and transaction.is_active
+        assert conn.exec_driver_sql('SELECT id, qty FROM target').all() == [(1, 10)]
 
 
 postgres_engines = [name for name, url in engines.items() if make_url(url).get_backend_name() == 'postgresql']

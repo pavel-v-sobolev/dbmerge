@@ -82,7 +82,7 @@ Supply exactly one input: `data`, `source_table_name`, or `source_query`.
 `con=engine` is equivalent to `engine=engine`. If `con` is an open synchronous SQLAlchemy `Connection`, DBMerge uses that session for metadata, staging, and writes. It does not close or replace the connection. Keep it open and do not run unrelated work on it or change its transaction until the merge context exits.
 
 - **No active transaction when constructing `DBMerge`:** DBMerge manages its transactions on that connection, including `commit_all_steps`. Use this to access session-local objects such as a temporary source table that survives a commit.
-- **Active transaction when constructing `DBMerge`:** You own the transaction, even if a previous query opened it implicitly. This mode is supported on **PostgreSQL only**, without `AUTOCOMMIT`, and requires an existing target. DBMerge does not create target schemas, tables or columns in this mode. It uses a savepoint for its staging and writes, releases it on success, and rolls it back if the merge fails or the context exits without executing. Your outer transaction still needs a commit or rollback. Omit `commit_all_steps` in both the constructor and `exec()`; neither `True` nor `False` applies.
+- **Active transaction when constructing `DBMerge`:** You own the transaction, even if a previous statement opened it implicitly. This mode is supported on **PostgreSQL and SQLite**, without `AUTOCOMMIT`, and requires an existing target. DBMerge does not create target schemas, tables or columns in this mode. It uses a savepoint for its staging and writes, releases it on success, and rolls it back if the merge fails or the context exits without executing. Your outer transaction still needs a commit or rollback. Omit `commit_all_steps` in both the constructor and `exec()`; neither `True` nor `False` applies.
 
 ```python
 with engine.begin() as conn:
@@ -91,9 +91,11 @@ with engine.begin() as conn:
     # Other work using conn here is part of the same transaction.
 ```
 
+On SQLite, the `sqlite3` driver must also be in an actual transaction. In legacy transaction mode, `conn.begin()` or a `SELECT` alone is not enough. On a fresh connection, call `conn.exec_driver_sql("BEGIN")` before constructing `DBMerge` and commit or roll back on `conn` afterward. Prior DML that already started a SQLite transaction also suffices. Another option on Python 3.12+ is `connect_args={"autocommit": False}` when creating the engine; with that setup, use the `engine.begin()` example above without issuing a second `BEGIN`.
+
 `MergeTracker`, `MartLoop` and `Lease` still take an `Engine`. Do not attach a tracker or lease to a merge in an external transaction, or pass that merge to `tracker.exec_merge()`. To journal it, use `tracker.exec(operation, ...)` with a callback that opens and commits the data transaction before returning. A mart callback likewise must commit before returning or yielding a completed rebuild block.
 
-When using a supplied `Connection`, CockroachDB serialization errors are not retried on a fresh connection, and the `mssql-python` loader uses ordinary inserts instead of opening a second connection for bulk copy.
+When using a supplied `Connection`, CockroachDB serialization errors are not retried on a fresh connection. SQL Server accepts a supplied `Connection` only if no transaction is active; DBMerge then manages the transactions on that connection. With `mssql-python` this uses ordinary inserts to keep the staging load on the supplied connection. `engine=` and `con=engine` still allow the native bulk copy, which opens a second connection.
 
 #### Exceptions
 

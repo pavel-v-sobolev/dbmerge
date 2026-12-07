@@ -27,7 +27,7 @@ Supported: PostgreSQL, MySQL/MariaDB, SQLite, MS SQL Server, CockroachDB, DuckDB
 | Parameter | Meaning |
 |---|---|
 | `engine` | SQLAlchemy `Engine` from `create_engine()`. For ClickHouse also a clickhouse-connect client. |
-| `con` | Keyword-only alternative to `engine`: SQLAlchemy `Engine` or open `Connection`. Prefer `engine=` for ordinary merges. DBMerge never closes a supplied connection. If it already has a transaction, PostgreSQL can merge into an existing target under a savepoint; omit `commit_all_steps`, tracker and leases, and commit or roll back yourself. Otherwise DBMerge manages transactions on the supplied connection. |
+| `con` | Keyword-only alternative to `engine`: SQLAlchemy `Engine` or open `Connection`. Prefer `engine=` for ordinary merges. DBMerge never closes a supplied connection. PostgreSQL and SQLite can merge into an existing target under a savepoint in the caller's transaction; SQLite must already have a real transaction in the driver (`conn.exec_driver_sql("BEGIN")` in legacy mode if nothing has started it). Omit `commit_all_steps`, tracker and leases, and commit or roll back yourself. With no active SQLAlchemy transaction, DBMerge manages transactions on the supplied connection. |
 | `table_name` | Target table. |
 | `data` | Python source rows. Supply exactly one of `data`, `source_table_name`, or `source_query`. All dict rows must have the same keys; DataFrame column names must be unique. |
 | `source_table_name` / `source_schema` | Read the source straight from a table or view instead of Python memory. |

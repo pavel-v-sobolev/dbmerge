@@ -314,9 +314,10 @@ class DBMerge:
                 For ClickHouse, a "clickhousedb://" engine (clickhouse-connect) or a clickhouse_connect client; the target
                 table must be a ReplacingMergeTree.
             con (Engine | Connection): Alternative to engine. An open Connection stays caller-owned.
-                If it already has a transaction, PostgreSQL can merge into an existing target
-                under a savepoint without committing the caller's transaction. Otherwise DBMerge
-                manages transactions as with an Engine. Do not pass both engine and con.
+                PostgreSQL and SQLite can merge into an existing target under a savepoint without
+                committing the caller's transaction. On SQLite, the driver must already be in a
+                real transaction. If SQLAlchemy has no active transaction, DBMerge manages
+                transactions as with an Engine. Do not pass both engine and con.
             table_name (str): The name of the target table where data will be merged.
             tracker (MergeTracker, optional): Caller-owned journal for exec(). The result remains
                 mergeResult; tracking_record holds the journal record. None disables tracking.
@@ -399,23 +400,23 @@ class DBMerge:
         """
         
 
-        self._borrowed_connection = isinstance(con, Connection)
-        self._external_transaction = False
+        engine, con = self._resolve_connectable(engine, con)
+        self._borrowed_connection = con is not None
+        self._external_transaction = con is not None and con.in_transaction()
         self._merge_savepoint = None
-        if (engine is None) == (con is None):
-            raise IncorrectParameter('Pass exactly one of engine or con')
-        if con is not None:
-            if self._borrowed_connection:
-                if con.closed or con.invalidated:
-                    raise IncorrectParameter('con must be an open, valid SQLAlchemy Connection')
-                self._external_transaction = con.in_transaction()
-                engine = con.engine
-            elif isinstance(con, Engine):
-                engine = con
-            else:
-                raise IncorrectParameter('con must be a SQLAlchemy Engine or Connection')
-        if self._external_transaction and any(arg is not None for arg in (tracker, lease_options, lease_handle)):
-            raise IncorrectParameter('tracker and leases are not supported in an external transaction')
+        self._validate_init_params(
+            engine=engine, con=con, table_name=table_name, data=data,
+            delete_mode=delete_mode, delete_mark_field=delete_mark_field,
+            delete_mark_values=delete_mark_values,
+            merged_on_field=merged_on_field, inserted_on_field=inserted_on_field,
+            skip_update_fields=skip_update_fields, skip_compare_fields=skip_compare_fields,
+            key=key, data_types=data_types, schema=schema, temp_schema=temp_schema,
+            source_table_name=source_table_name, source_schema=source_schema, source_query=source_query,
+            can_create_table=can_create_table, can_create_columns=can_create_columns,
+            can_create_schemas=can_create_schemas, commit_all_steps=commit_all_steps,
+            chunk_size=chunk_size, bulk_load=bulk_load, tracker=tracker,
+            lease_options=lease_options, lease_handle=lease_handle,
+        )
 
         try:
             from .tracking import MergeTracker
@@ -443,32 +444,9 @@ class DBMerge:
             self.tracking_record = None
             _ensure_logger_handler()
 
-            init_params = dict(engine=engine, table_name=table_name, data=data,
-                               delete_mode=delete_mode, delete_mark_field=delete_mark_field,
-                               delete_mark_values=delete_mark_values,
-                               merged_on_field=merged_on_field, inserted_on_field=inserted_on_field,
-                               skip_update_fields=skip_update_fields,
-                               skip_compare_fields=skip_compare_fields, key=key, data_types=data_types,
-                               schema=schema, temp_schema=temp_schema,
-                               source_table_name=source_table_name, source_schema=source_schema,
-                               source_query=source_query,
-                               can_create_table=can_create_table, can_create_columns=can_create_columns,
-                               can_create_schemas=can_create_schemas,
-                               commit_all_steps=commit_all_steps, chunk_size=chunk_size,
-                               bulk_load=bulk_load)
-            self._validate_init_params(**init_params)
-
             # The dialect is known only once the engine is known to be an engine at all.
             self.dialect_name = CLICKHOUSE_DIALECT if _is_clickhouse_client(engine) else engine.dialect.name
             dialect_name = self.dialect_name
-            if self._external_transaction:
-                if dialect_name != 'postgresql':
-                    raise IncorrectParameter('An external transaction via con is supported only on PostgreSQL')
-                if (con.get_execution_options().get('isolation_level') == 'AUTOCOMMIT'
-                        or getattr(con.connection.dbapi_connection, 'autocommit', False) is True):
-                    raise IncorrectParameter('An external transaction via con cannot use AUTOCOMMIT')
-                if commit_all_steps is not None:
-                    raise IncorrectParameter('commit_all_steps is not supported in an external transaction')
             # The module that does what this dialect needs done differently, None for the generic flow.
             self._dialect_module = _load_dialect_module(dialect_name)
 
@@ -1510,12 +1488,45 @@ class DBMerge:
             self.table = self._load_table_metadata_from_db(self.table_name,self.schema)
                
 
-    def _validate_init_params(self, engine, table_name, data, delete_mode, delete_mark_field,
+    @staticmethod
+    def _resolve_connectable(engine, con):
+        """Return the engine (or legacy ClickHouse client) and an optional borrowed connection."""
+        if (engine is None) == (con is None):
+            raise IncorrectParameter('Pass exactly one of engine or con')
+        if con is None:
+            return engine, None
+        if isinstance(con, Engine):
+            return con, None
+        if not isinstance(con, Connection):
+            raise IncorrectParameter('con must be a SQLAlchemy Engine or Connection')
+        if con.closed or con.invalidated:
+            raise IncorrectParameter('con must be an open, valid SQLAlchemy Connection')
+        return con.engine, con
+
+    @staticmethod
+    def _validate_external_transaction(conn, commit_all_steps, tracker, lease_options, lease_handle):
+        if any(arg is not None for arg in (tracker, lease_options, lease_handle)):
+            raise IncorrectParameter('tracker and leases are not supported in an external transaction')
+        dialect_name = conn.dialect.name
+        if dialect_name not in ('postgresql', 'sqlite'):
+            raise IncorrectParameter('An external transaction via con is supported only on PostgreSQL and SQLite')
+        dbapi_connection = conn.connection.dbapi_connection
+        if (conn.get_execution_options().get('isolation_level') == 'AUTOCOMMIT'
+                or getattr(dbapi_connection, 'autocommit', False) is True):
+            raise IncorrectParameter('An external transaction via con cannot use AUTOCOMMIT')
+        # With sqlite3 legacy transaction control, SQLAlchemy can report a transaction before
+        # SQLite has run BEGIN. Releasing a savepoint in that state would commit the merge.
+        if dialect_name == 'sqlite' and not getattr(dbapi_connection, 'in_transaction', False):
+            raise IncorrectParameter('An external SQLite transaction requires an actual BEGIN before DBMerge')
+        if commit_all_steps is not None:
+            raise IncorrectParameter('commit_all_steps is not supported in an external transaction')
+
+    def _validate_init_params(self, engine, con, table_name, data, delete_mode, delete_mark_field,
                               delete_mark_values, merged_on_field, inserted_on_field,
                               skip_update_fields, skip_compare_fields, key,
                               data_types, schema, temp_schema, source_table_name, source_schema, source_query,
                               can_create_table, can_create_columns, can_create_schemas,
-                              commit_all_steps, chunk_size, bulk_load):
+                              commit_all_steps, chunk_size, bulk_load, tracker, lease_options, lease_handle):
         """Validate user-supplied arguments up front so that a wrong type raises a
         clear IncorrectParameter instead of an obscure crash deeper in the merge."""
 
@@ -1528,6 +1539,9 @@ class DBMerge:
         if isinstance(engine, Engine) and engine.dialect.name == 'clickhouse':
             raise IncorrectParameter('ClickHouse is supported through clickhouse-connect: create the engine with '
                                      'a "clickhousedb://" URL or pass a clickhouse_connect client.')
+
+        if self._external_transaction:
+            self._validate_external_transaction(con, commit_all_steps, tracker, lease_options, lease_handle)
 
         if not isinstance(table_name, str) or table_name.strip() == '':
             raise IncorrectParameter(f'"table_name" must be a non-empty string, got {table_name!r}.')

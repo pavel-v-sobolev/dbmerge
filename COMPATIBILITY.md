@@ -85,7 +85,7 @@ The database still decides which names are valid. For example, PostgreSQL normal
 Some data goes row by row even with `bulk_load=True`, so that what is stored does not change:
 
 - PostgreSQL and CockroachDB: a staging table with an `ARRAY` or `Interval` column; a chunk the CSV can not carry as the driver would send it (a column of mixed types, an integer beyond 64 bits); a timestamp column without time zone when the session `TimeZone` is unknown to Python.
-- mssql-python: a chunk with a `datetimeoffset` value whose offset is not UTC — see [MS SQL Server](#ms-sql-server) — and a chunk the bulk copy fails on. Bulk copy runs on a second connection that mssql-python opens from the connection string; if that connection fails, the data goes row by row.
+- mssql-python: a chunk with a `datetimeoffset` value whose offset is not UTC — see [MS SQL Server](#ms-sql-server) — and a chunk the bulk copy fails on. Bulk copy runs on a second connection. With `con=` set to an open `Connection` rather than an `Engine`, DBMerge skips bulk copy and loads all staging rows on that connection instead.
 - pyodbc: a chunk `fast_executemany` fails on. It is rolled back to a savepoint first, so the row by row `INSERT` reports the real error rather than the primary key of the staging table.
 - DuckDB: a chunk Arrow can not put in a table (a column of mixed types).
 - Oracle: a chunk the array DML refuses — a column with values of different Python types, which python-oracledb Thin mode checks before it sends anything (DPY-3013), or any other value the column rejects. The chunk is rolled back to a savepoint and inserted row by row, which reports the same error the row by row path reports.
