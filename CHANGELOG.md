@@ -4,6 +4,9 @@ All notable changes to DBMerge. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+### Added
+- `DBMerge(con=...)` accepts a SQLAlchemy engine or an open connection. Existing `engine=` calls are unchanged. PostgreSQL merges into an existing target can participate in the caller's active transaction.
+
 ## [2.8.0] - 2026-12-01
 
 ### Changed

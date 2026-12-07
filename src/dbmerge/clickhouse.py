@@ -119,7 +119,8 @@ def open_session(merge: DBMerge):
     if isinstance(merge.engine, Engine):
         # A pooled connection of the engine is held for the whole merge, so that closing it gives it back
         # to the pool. The statements themselves run through the clickhouse-connect client inside it.
-        merge.conn = merge.engine.connect()
+        if not merge._borrowed_connection:
+            merge.conn = merge.engine.connect()
         merge.client = merge.conn.connection.dbapi_connection.client
         merge.ch_dialect = merge.engine.dialect
     else:

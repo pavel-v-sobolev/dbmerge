@@ -96,7 +96,7 @@ def reflect_table(merge, table_name, schema):
             f'{sorted(json_columns)}, which need SQLAlchemy 2.1 or newer '
             f'(found {sqlalchemy.__version__}). Upgrade, or serialize the values '
             'to JSON strings and use Text/CLOB columns instead.')
-    return Table(table_name, merge.metadata, autoload_with=merge.engine, schema=schema,
+    return Table(table_name, merge.metadata, autoload_with=merge._reflection_bind, schema=schema,
                  extend_existing=True)
 
 

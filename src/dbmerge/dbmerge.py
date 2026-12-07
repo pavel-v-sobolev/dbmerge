@@ -25,7 +25,7 @@ from datetime import datetime, date
 from dataclasses import dataclass, field
 
 from sqlalchemy import inspect, and_, or_, not_, insert, select, update, delete, exists, literal, literal_column
-from sqlalchemy import Engine, Table, MetaData, Column, ColumnElement
+from sqlalchemy import Connection, Engine, Table, MetaData, Column, ColumnElement
 from sqlalchemy import String, Text, Integer, BigInteger, Numeric, Double, Boolean, DateTime, Date, Time, JSON, Uuid, LargeBinary
 from sqlalchemy import types, dialects, func, schema
 from sqlalchemy.sql.elements import TextClause
@@ -266,8 +266,8 @@ class DBMerge:
     """
 
     def __init__(self,
-                 engine: Engine, 
-                 table_name: str, 
+                 engine: Engine | None = None,
+                 table_name: str | None = None,
                  data: list[dict[str,Any]] | dict[str,list] | PandasDataFrame | PolarsDataFrame | None = None,
                  delete_mode: Literal['no', 'delete', 'mark']='no',
                  delete_mark_field: str | None = None,
@@ -285,20 +285,21 @@ class DBMerge:
                  can_create_table: bool = True,
                  can_create_columns: bool = True,
                  can_create_schemas: bool = True,
-                 commit_all_steps: bool = True,
+                 commit_all_steps: bool | None = None,
                  chunk_size: int | None = None,
                  bulk_load: bool = True,
                  tracker: MergeTracker | None = None,
                  lease_options: LeaseOptions | None = None,
                  lease_handle: LeaseHandle | None = None,
                  use_safe_border: bool = False,
-                 *, source_query: str | SelectBase | TextClause | None = None) -> None:
+                 *, source_query: str | SelectBase | TextClause | None = None,
+                 con: Engine | Connection | None = None) -> None:
         """
         Init function prepares the database and internal structures before the merge operation.
         
         Key Preparation Steps:
         - Prepares the target, creating the table or missing columns only when enabled.
-        - Creates staging. Constructor DDL is committed independently of data execution.
+        - Creates staging. When DBMerge manages the transaction, constructor DDL commits separately.
         - Use a context manager to ensure cleanup even if exec() is not called.
 
         Preferable usage (Context Manager):
@@ -312,6 +313,10 @@ class DBMerge:
                 CockroachDB, DuckDB, ClickHouse and Oracle; COMPATIBILITY.md lists the drivers and versions.
                 For ClickHouse, a "clickhousedb://" engine (clickhouse-connect) or a clickhouse_connect client; the target
                 table must be a ReplacingMergeTree.
+            con (Engine | Connection): Alternative to engine. An open Connection stays caller-owned.
+                If it already has a transaction, PostgreSQL can merge into an existing target
+                under a savepoint without committing the caller's transaction. Otherwise DBMerge
+                manages transactions as with an Engine. Do not pass both engine and con.
             table_name (str): The name of the target table where data will be merged.
             tracker (MergeTracker, optional): Caller-owned journal for exec(). The result remains
                 mergeResult; tracking_record holds the journal record. None disables tracking.
@@ -394,6 +399,24 @@ class DBMerge:
         """
         
 
+        self._borrowed_connection = isinstance(con, Connection)
+        self._external_transaction = False
+        self._merge_savepoint = None
+        if (engine is None) == (con is None):
+            raise IncorrectParameter('Pass exactly one of engine or con')
+        if con is not None:
+            if self._borrowed_connection:
+                if con.closed or con.invalidated:
+                    raise IncorrectParameter('con must be an open, valid SQLAlchemy Connection')
+                self._external_transaction = con.in_transaction()
+                engine = con.engine
+            elif isinstance(con, Engine):
+                engine = con
+            else:
+                raise IncorrectParameter('con must be a SQLAlchemy Engine or Connection')
+        if self._external_transaction and any(arg is not None for arg in (tracker, lease_options, lease_handle)):
+            raise IncorrectParameter('tracker and leases are not supported in an external transaction')
+
         try:
             from .tracking import MergeTracker
 
@@ -438,6 +461,14 @@ class DBMerge:
             # The dialect is known only once the engine is known to be an engine at all.
             self.dialect_name = CLICKHOUSE_DIALECT if _is_clickhouse_client(engine) else engine.dialect.name
             dialect_name = self.dialect_name
+            if self._external_transaction:
+                if dialect_name != 'postgresql':
+                    raise IncorrectParameter('An external transaction via con is supported only on PostgreSQL')
+                if (con.get_execution_options().get('isolation_level') == 'AUTOCOMMIT'
+                        or getattr(con.connection.dbapi_connection, 'autocommit', False) is True):
+                    raise IncorrectParameter('An external transaction via con cannot use AUTOCOMMIT')
+                if commit_all_steps is not None:
+                    raise IncorrectParameter('commit_all_steps is not supported in an external transaction')
             # The module that does what this dialect needs done differently, None for the generic flow.
             self._dialect_module = _load_dialect_module(dialect_name)
 
@@ -461,13 +492,10 @@ class DBMerge:
 
             # Execution defaults (see exec). A merge run through MergeTracker has no place to pass
             # these to exec, so they are set here and exec() falls back to them unless overridden.
-            self._commit_all_steps = commit_all_steps
+            self._commit_all_steps = True if commit_all_steps is None else commit_all_steps
             self._chunk_size = chunk_size
             self._bulk_load = bulk_load
 
-            # A dialect module that opens the session itself reads the catalog its own way too: a
-            # clickhouse-connect client can not be inspected at all.
-            self.inspector = None if self._dialect_hook('open_session') else inspect(self.engine)
             self.metadata = MetaData()
 
             if dialect_name in ('mysql','mariadb'):
@@ -523,10 +551,19 @@ class DBMerge:
             self.skip_update_fields = skip_update_fields if skip_update_fields is not None else []
             self.skip_compare_fields = skip_compare_fields if skip_compare_fields is not None else []
 
-            if hook := self._dialect_hook('open_session'):
-                hook(self)
-            else:
+            if self._borrowed_connection:
+                self.conn = con
+                if self._external_transaction:
+                    self._merge_savepoint = self.conn.begin_nested()
+            open_session = self._dialect_hook('open_session')
+            if open_session:
+                open_session(self)
+            elif not self._borrowed_connection:
                 self.conn = engine.connect()
+            # ClickHouse reads its own catalog. Other dialects must reflect in the borrowed
+            # session so local objects and uncommitted changes are visible.
+            self._reflection_bind = self.conn if self._borrowed_connection else self.engine
+            self.inspector = None if open_session else inspect(self._reflection_bind)
 
             if self.schema is not None:
                 self.table_full_name = self.schema+'.'+table_name
@@ -696,6 +733,8 @@ class DBMerge:
 
             if self.table is None:
                 if can_create_table:
+                    if self._external_transaction:
+                        raise IncorrectParameter('An external transaction requires an existing target table')
                     logger.info(f'Table "{self.table_full_name}" does not exist. Creating.')
                     self._check_given_types()    
                     if self.source_query is not None:
@@ -712,6 +751,8 @@ class DBMerge:
             else:
                 if len(self.new_fields)>0:
                     if can_create_columns:
+                        if self._external_transaction:
+                            raise IncorrectParameter('Cannot add target columns in an external transaction')
                         self._check_given_types()
                         if self.source_query is not None:
                             _source_query.resolve_types(self)
@@ -732,10 +773,10 @@ class DBMerge:
             self._create_temp_table()
 
 
-        except Exception:
-            if hasattr(self, 'conn'):
-                self.conn.rollback()
-                self.conn.close()
+        except BaseException:
+            self._rollback_after_failure()
+            if not self._external_transaction:
+                self._close()
             raise
 
 
@@ -785,9 +826,8 @@ class DBMerge:
             commit_all_steps (bool, optional): If True, every step (temp insert, target insert, update, delete) is committed
                 immediately; if False, a single commit is issued after all steps complete successfully. None (default) takes
                 the value given to the constructor. Must be a real boolean: a string such as 'false' is rejected instead of
-                being treated as truthy. It applies to the data only - schema changes (creating the target table, adding
-                columns, creating and dropping the staging table) are always committed on their own and never roll back with
-                the data. Has no effect on ClickHouse.
+                being treated as truthy. When DBMerge manages the transaction, schema changes commit separately.
+                Omit this option in an external transaction. Has no effect on ClickHouse.
             chunk_size (int, optional): Defines the batch size when inserting raw data (from lists of dicts, dicts of lists
                 or Pandas/Polars DataFrames) into the temporary table to avoid memory/query-size limits. None (default) takes
                 the value given to the constructor, and that in turn defaults to 10000, to 100,000 for the bulk copy of
@@ -826,9 +866,18 @@ class DBMerge:
               insert_condition=None, commit_all_steps=None, chunk_size=None, bulk_load=None):
         if self.merge_finished:
             raise IncorrectParameter(f'Merge exec already finished on table {self.table_full_name}')
+        if self._borrowed_connection and (self.conn.closed or self.conn.invalidated):
+            raise IncorrectParameter('con must stay open and valid until DBMerge finishes')
 
         # Explicit execution arguments override the defaults supplied at construction.
-        if commit_all_steps is None:
+        if self._external_transaction:
+            if commit_all_steps is not None:
+                raise IncorrectParameter('commit_all_steps is not supported in an external transaction')
+            if (not self._merge_savepoint.is_active
+                    or self.conn.get_nested_transaction() is not self._merge_savepoint):
+                raise IncorrectParameter('Keep the external transaction open and unchanged until DBMerge finishes')
+            commit_all_steps = False
+        elif commit_all_steps is None:
             commit_all_steps = self._commit_all_steps
         if chunk_size is None:
             chunk_size = self._chunk_size
@@ -888,13 +937,13 @@ class DBMerge:
                 self.update_condition = and_(self.update_condition, border) if self.update_condition is not None else border
                 self.delete_condition = and_(self.delete_condition, border) if self.delete_condition is not None else border
             self._apply_lease_conditions()
-            return self._execute_steps(commit_all_steps)
-        except Exception:
-            try:
-                if hasattr(self, 'conn'):
-                    self.conn.rollback()
-            except Exception as e:
-                logger.warning(f'Rollback after a failed merge failed as well: {e}')
+            result = self._execute_steps(commit_all_steps)
+            if self._external_transaction:
+                self._drop_temp_table()
+                self._merge_savepoint.commit()
+            return result
+        except BaseException:
+            self._rollback_after_failure()
             raise
         finally:
             try:
@@ -904,8 +953,10 @@ class DBMerge:
 
 
     def _execute_steps(self, commit_all_steps: bool) -> mergeResult:
-        if hook := self._dialect_hook('execute_merge'):
-            return hook(self, lambda: self._exec_steps(commit_all_steps))
+        # CockroachDB's retry replaces the session, which is not ours to replace with con=.
+        if not self._borrowed_connection:
+            if hook := self._dialect_hook('execute_merge'):
+                return hook(self, lambda: self._exec_steps(commit_all_steps))
         return self._exec_steps(commit_all_steps)
 
 
@@ -942,7 +993,8 @@ class DBMerge:
             delete_msg = 'Deleted: no'
             self.delete_time = 0
 
-        self.conn.commit()
+        if not self._external_transaction:
+            self.conn.commit()
         self._check_lease()
         self.total_time = self.temp_insert_time + self.insert_time + self.update_time + self.delete_time
         logger.info(f'Merged data into table "{self.table_full_name}". ' + ', '.join(
@@ -965,19 +1017,39 @@ class DBMerge:
 
     def __exit__(self, exc_type, exc_value, traceback):
         self._close()
+        if self._borrowed_connection:
+            self.merge_finished = True
+
+    def _rollback_after_failure(self):
+        try:
+            if self._external_transaction:
+                savepoint = self._merge_savepoint
+                if savepoint is not None and savepoint.is_active:
+                    savepoint.rollback()
+                # The staging table was created inside the savepoint; there is no separate DROP.
+                self.temp_table = None
+            elif hasattr(self, 'conn'):
+                self.conn.rollback()
+        except Exception as e:
+            logger.warning(f'Rollback after a failed or unused merge failed: {e}')
 
     def _close(self):
-        """
-        Drops the staging table and closes the connection. Never raises: a failure here must not hide the
-        error of the merge, and after a merge that succeeded its data is committed already. Warn only if
-        the staging table can outlive the database session.
-        """
+        """Clean up unused staging and owned connections without masking a merge error."""
+        if self._external_transaction:
+            if self._merge_savepoint is not None and self._merge_savepoint.is_active:
+                self._rollback_after_failure()
+            return
         temp_table = getattr(self, 'temp_table', None)
         try:
             if temp_table is not None:
                 try:
                     self._drop_temp_table()
                 except Exception as e:
+                    if self._borrowed_connection:
+                        self._rollback_after_failure()
+                        logger.warning(f'Could not drop the staging table "{temp_table.fullname}": {e}')
+                        self.temp_table = None
+                        return
                     # The connection may have broken along with the merge. Once it is closed,
                     # _drop_temp_table tries a regular staging table again on another connection of the pool.
                     self._close_connection()
@@ -993,7 +1065,7 @@ class DBMerge:
 
     def _close_connection(self):
         try:
-            if hasattr(self, 'conn') and not self.conn.closed:
+            if not self._borrowed_connection and hasattr(self, 'conn') and not self.conn.closed:
                 self.conn.close()
         except Exception as e:
             logger.warning(f'Could not close the connection: {e}')
@@ -1020,8 +1092,11 @@ class DBMerge:
             # not anything gets created, so that the DDL below - and any DDL later in __init__ -
             # stays alone in its own transaction. CockroachDB refuses a multi-statement transaction
             # that contains a schema change under a weak isolation level.
-            self.conn.commit()
+            if not self._external_transaction:
+                self.conn.commit()
             if not schema_exists:
+                if self._external_transaction:
+                    raise IncorrectParameter(f'Schema "{schema_name}" must exist in an external transaction')
                 if self.can_create_schemas:
                     logger.info(f"""Creating schema "{schema_name}".""")
                     self.conn.execute(schema.CreateSchema(schema_name))
@@ -1512,10 +1587,10 @@ class DBMerge:
                 raise IncorrectParameter(f'"{name}" must be a boolean, got {type(value).__name__}.')
 
         # execution defaults
-        for name, value in (('commit_all_steps', commit_all_steps),
-                            ('bulk_load', bulk_load)):
-            if not isinstance(value, bool):
-                raise IncorrectParameter(f'"{name}" must be a boolean, got {type(value).__name__}.')
+        if commit_all_steps is not None and not isinstance(commit_all_steps, bool):
+            raise IncorrectParameter('"commit_all_steps" must be a boolean or None.')
+        if not isinstance(bulk_load, bool):
+            raise IncorrectParameter(f'"bulk_load" must be a boolean, got {type(bulk_load).__name__}.')
         if chunk_size is not None:
             if not isinstance(chunk_size, int) or isinstance(chunk_size, bool) or chunk_size <= 0:
                 raise IncorrectParameter(f'"chunk_size" must be a positive integer or None, '
@@ -1794,7 +1869,7 @@ class DBMerge:
             return hook(self, table_name, schema)
         table_exists = self.inspector.has_table(table_name, schema)
         if table_exists:
-            table = Table(table_name, self.metadata, autoload_with=self.engine, schema=schema,
+            table = Table(table_name, self.metadata, autoload_with=self._reflection_bind, schema=schema,
                                extend_existing=True)
             return table
 
@@ -1883,7 +1958,8 @@ class DBMerge:
                 for c in self.table.c]
 
         # As everywhere else, the schema change is kept alone in its own transaction.
-        self.conn.commit()
+        if not self._external_transaction:
+            self.conn.commit()
 
         # A TEMPORARY table lives in the session's own local buffers, so the staging data never
         # enters shared_buffers: it neither evicts the real working set nor makes every DROP scan
@@ -1902,10 +1978,15 @@ class DBMerge:
             table_exists = self.inspector.has_table(temp_table_name, self.temp_schema)
             if table_exists:
                 raise TempTableAlreadyExists(f'Temp table "{temp_table_name}" already exists in schema "{self.temp_schema}"')
+            if self._borrowed_connection:
+                # The borrowed-session inspector opened a transaction on conn. Keep CREATE
+                # separate from the catalog check, as required by CockroachDB at READ COMMITTED.
+                self.conn.commit()
             self.temp_table = Table(temp_table_name, self.metadata, *cols, schema = self.temp_schema)
             self.temp_table.create(bind=self.conn, checkfirst=False)
 
-        self.conn.commit()        
+        if not self._external_transaction:
+            self.conn.commit()
 
 
     def _insert_data_to_temp(self):
@@ -1978,11 +2059,15 @@ class DBMerge:
 
     def _drop_temp_table(self):
         if hasattr(self, 'temp_table') and self.temp_table is not None:
+            if self._borrowed_connection and (self.conn.closed or self.conn.invalidated):
+                raise IncorrectParameter('Cannot drop staging on a closed or invalidated borrowed connection')
             if hook := self._dialect_hook('drop_table'):
                 hook(self, self.temp_table)
             # TEMPORARY tables (sqlite/mysql/mariadb) are visible only on the connection
             # that created them: dropping via the engine runs on another pooled connection
             # where the table does not exist, leaving it alive until the pool recycles.
+            elif self._external_transaction:
+                self.temp_table.drop(self.conn, checkfirst=False)
             elif hasattr(self, 'conn') and not self.conn.closed:
                 # checkfirst=False for the same reason as on creation, and there is nothing to
                 # check anyway: the name carries a unique id, so this table is ours and exists.

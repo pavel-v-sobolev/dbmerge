@@ -363,6 +363,9 @@ class MergeTracker:
             raise IncorrectParameter("exec_merge() expects a dbmerge instance with table_name and exec()")
         if getattr(merge, "merge_finished", False):
             raise IncorrectParameter(f'Merge of table "{table_name}" is already finished')
+        if getattr(merge, "_external_transaction", False):
+            raise IncorrectParameter('Cannot track a merge in an external transaction; '
+                                     'use tracker.exec() around an operation that commits before returning')
         bound_tracker = getattr(merge, 'tracker', None)
         if bound_tracker is not None and bound_tracker is not self:
             raise IncorrectParameter('Merge is configured with a different tracker')

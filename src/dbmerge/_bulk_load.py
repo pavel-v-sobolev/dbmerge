@@ -48,7 +48,9 @@ def loader_for(merge: DBMerge):
         warn_without_pyarrow(merge.dialect_name)
 
     elif merge.dialect_name == 'mssql' and merge.conn.dialect.driver == 'mssqlpython':
-        return _mssql_python_bulkcopy
+        # This native loader opens a second connection; borrowed sessions must stay on con.
+        if not merge._borrowed_connection:
+            return _mssql_python_bulkcopy
 
     elif merge.dialect_name == 'mssql' and merge.conn.dialect.driver == 'pyodbc':
         return _pyodbc_fast_executemany

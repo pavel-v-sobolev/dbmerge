@@ -27,6 +27,7 @@ Supported: PostgreSQL, MySQL/MariaDB, SQLite, MS SQL Server, CockroachDB, DuckDB
 | Parameter | Meaning |
 |---|---|
 | `engine` | SQLAlchemy `Engine` from `create_engine()`. For ClickHouse also a clickhouse-connect client. |
+| `con` | Keyword-only alternative to `engine`: SQLAlchemy `Engine` or open `Connection`. Prefer `engine=` for ordinary merges. DBMerge never closes a supplied connection. If it already has a transaction, PostgreSQL can merge into an existing target under a savepoint; omit `commit_all_steps`, tracker and leases, and commit or roll back yourself. Otherwise DBMerge manages transactions on the supplied connection. |
 | `table_name` | Target table. |
 | `data` | Python source rows. Supply exactly one of `data`, `source_table_name`, or `source_query`. All dict rows must have the same keys; DataFrame column names must be unique. |
 | `source_table_name` / `source_schema` | Read the source straight from a table or view instead of Python memory. |
@@ -137,7 +138,7 @@ with DBMerge(engine=engine, data=data, table_name="Facts", key=['id'],
 
 - **With `delete_mode='delete'` or `'mark'`, absence means deletion or marking within the selected scope.** Use `delete_condition` for a complete slice and leave deletion off for an incremental batch. An accepted empty snapshot affects every target row in scope.
 - **`commit_all_steps=True` (the default) is not atomic.** Earlier committed phases survive a failure. On transactional backends, `commit_all_steps=False` groups data writes in one transaction; this does not include DDL or the tracking journal and has no effect on ClickHouse.
-- **`commit_all_steps` covers the data, never the schema.** Creating the target table, adding a column and creating or dropping the staging table are always committed on their own, whichever value you pass.
+- **`commit_all_steps` covers the data, never the schema.** When DBMerge manages the transaction, target DDL and staging DDL commit separately. In a caller-owned PostgreSQL transaction, target DDL is not performed and staging uses the merge savepoint.
 - **The merge key must be unique in the target table.** Duplicates in the *source* are caught automatically by the staging table's primary key (not on ClickHouse), but if the target has no primary key or unique index on the key columns, duplicate rows there are all overwritten with the same source row, silently. That is the database schema's responsibility.
 - **Automatic schema creation is a convenience, not a schema tool.** It infers types from sample values and cannot recover precision, scale, length or timezone policy, and each backend resolves the resulting generic type differently. In production, manage the schema with migrations and pass `can_create_table=False, can_create_columns=False`.
 - **`delete_mark_field` must be a dedicated flag column.** The mark phase writes `1`/`True` into it and the update phase writes `0`/`False` back, so any other meaning the column carries is destroyed. It cannot be part of `key`, nor the same column as `merged_on_field`/`inserted_on_field` — those combinations are rejected.

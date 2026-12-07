@@ -36,6 +36,7 @@ Supply exactly one input: `data`, `source_table_name`, or `source_query`.
 - **`lease_handle`** *(LeaseHandle | None, optional)*: Borrow an existing acquisition, usually `ctx.lease_handle` in a mart callback. Requires `tracker`; do not also supply `lease_options`.
 - **`use_safe_border`** *(bool, optional)*: Default `False`. Protect target rows at/after the destination's safe boundary from updates and marks. Requires `tracker`, a timestamp `merged_on_field`, and `delete_mode='no'` or `'mark'`; missing keys can still be inserted. See [tracking and marts](TRACKING_AND_MARTS.md).
 - **`engine`** *(sqlalchemy.engine.Engine | clickhouse_connect client)*: The SQLAlchemy engine connected to your database. Tested with PostgreSQL, MariaDB/MySQL, SQLite, MS SQL, CockroachDB, DuckDB, ClickHouse and Oracle — [COMPATIBILITY.md](COMPATIBILITY.md) lists the drivers and versions. For ClickHouse it may also be a clickhouse-connect client — see [ClickHouse](#clickhouse). Oracle support has limitations — see [ORACLE.md](ORACLE.md).
+- **`con`** *(Engine | Connection, optional, keyword-only)*: Alternative to `engine`. Supply exactly one. Use `engine=` for ordinary merges; use [`con=` with an open SQLAlchemy connection](#using-an-existing-connection) when you need a specific session or want to use your own transaction.
 - **`table_name`** *(str)*: The name of the target table where data will be merged.
 - **`data`** *(list[dict] | dict[str, list] | pd.DataFrame | pl.DataFrame | None, optional)*: The source data to merge. Accepts a list of dictionaries (e.g., `[{'col1': 'val1'}, ...]`), a dict of lists (e.g., `{'col1': ['val1', ...], ...}`) or a Pandas/Polars DataFrame. For a list of dictionaries, every row must have the same keys as the first one, and a DataFrame must not have two columns of one name: otherwise the values of a column would be lost, so either raises `IncorrectDataError`. A column the target computes itself (`GENERATED ALWAYS AS …`) can not be written, and raises `IncorrectParameter` when it comes in `data` (on DuckDB the database refuses it itself).
 - **`delete_mode`** *(Literal['no', 'delete', 'mark'], optional)*: Defines how to handle records that exist in the target table but are missing from the source data. 
@@ -75,6 +76,24 @@ Supply exactly one input: `data`, `source_table_name`, or `source_query`.
 - **`can_create_columns`** *(bool, optional)*: Defaults to `True`. Allows the module to append missing columns to the target table.
 - **`can_create_schemas`** *(bool, optional)*: Defaults to `True`. Allows the module to automatically create the target schema in the database if it does not exist.
 - **`commit_all_steps`**, **`chunk_size`**, **`bulk_load`**: Constructor defaults for [`exec()`](#execution-exec). For each option, an explicit execution value overrides the constructor; `None` uses the constructor setting. The constructor defaults are `True`, `None` (select the backend/loader default), and `True`, respectively.
+
+#### Using an existing connection
+
+`con=engine` is equivalent to `engine=engine`. If `con` is an open synchronous SQLAlchemy `Connection`, DBMerge uses that session for metadata, staging, and writes. It does not close or replace the connection. Keep it open and do not run unrelated work on it or change its transaction until the merge context exits.
+
+- **No active transaction when constructing `DBMerge`:** DBMerge manages its transactions on that connection, including `commit_all_steps`. Use this to access session-local objects such as a temporary source table that survives a commit.
+- **Active transaction when constructing `DBMerge`:** You own the transaction, even if a previous query opened it implicitly. This mode is supported on **PostgreSQL only**, without `AUTOCOMMIT`, and requires an existing target. DBMerge does not create target schemas, tables or columns in this mode. It uses a savepoint for its staging and writes, releases it on success, and rolls it back if the merge fails or the context exits without executing. Your outer transaction still needs a commit or rollback. Omit `commit_all_steps` in both the constructor and `exec()`; neither `True` nor `False` applies.
+
+```python
+with engine.begin() as conn:
+    with DBMerge(con=conn, data=data, table_name="orders", key=["id"]) as merge:
+        result = merge.exec()
+    # Other work using conn here is part of the same transaction.
+```
+
+`MergeTracker`, `MartLoop` and `Lease` still take an `Engine`. Do not attach a tracker or lease to a merge in an external transaction, or pass that merge to `tracker.exec_merge()`. To journal it, use `tracker.exec(operation, ...)` with a callback that opens and commits the data transaction before returning. A mart callback likewise must commit before returning or yielding a completed rebuild block.
+
+When using a supplied `Connection`, CockroachDB serialization errors are not retried on a fresh connection, and the `mssql-python` loader uses ordinary inserts instead of opening a second connection for bulk copy.
 
 #### Exceptions
 
@@ -167,7 +186,7 @@ with DBMerge(data=data, engine=engine, table_name="YourTable") as merge:
 - **`insert_condition`** *(ColumnElement, optional)*: An SQLAlchemy binary expression added to the `WHERE` clause of the insert phase. A source row missing from the target is inserted only when it also satisfies this condition. Build it on `merge.temp_table` (the row being inserted); to inspect other target rows use a correlated `EXISTS` over `merge.table.alias()`.
 - **`commit_all_steps`** *(bool | None, optional)*: `None` uses the constructor setting (normally `True`). If `True`, the staging load and each target phase commit separately. If `False`, a transactional backend commits the data once after all phases complete. Pass a boolean, not a string such as `'false'`.
 
-  It applies to the **data only**. Schema changes — creating the target table, adding columns, creating and dropping the staging table — are always committed on their own and are never part of the merge transaction, so `commit_all_steps=False` does not make them roll back with the data.
+  It applies to the **data only**, and only when DBMerge manages the transaction. In that case, schema changes — creating the target table, adding columns, creating and dropping the staging table — commit separately, so `commit_all_steps=False` does not make them roll back with the data.
 
   It has no effect on ClickHouse, which has no transactions: every statement there is final as soon as it runs.
 - **`chunk_size`** *(int, optional)*: Defaults to `10000`; to `100000` for the bulk copy of mssql-python, where every chunk opens a connection of its own; and to `1000000` on ClickHouse, where every insert creates a new part of the table and small ones are costly. Defines the batch size when inserting raw data (from lists of dicts, dicts of lists or Pandas/Polars DataFrames) into the temporary table to avoid memory/query-size limits. Must be a positive integer.
@@ -549,7 +568,7 @@ Automatic DDL is a convenience for development and ad-hoc loads. For production,
 
 ### 3. Per-step commits mean the merge is not atomic
 
-`exec()` defaults to `commit_all_steps=True`, which commits after **each** phase: staging load, update, insert, delete/mark. This keeps transactions, locks and WAL/undo small on large datasets, and it is a deliberate trade-off.
+When DBMerge manages the transaction, `exec()` defaults to `commit_all_steps=True`, which commits after **each** phase: staging load, update, insert, delete/mark. This keeps transactions, locks and WAL/undo small on large datasets, and it is a deliberate trade-off.
 
 It covers the data and nothing else. Every schema change is committed as it happens, whichever value you pass: the target table, any column added to it, and the staging table are already permanent by the time the first row is written. `commit_all_steps=False` therefore makes the *rows* all-or-nothing, not the schema.
 
