@@ -51,6 +51,11 @@ EPOCH = datetime(1900, 1, 1, tzinfo=timezone.utc)
 MARTS_TABLE = "dbmerge_marts"
 
 
+def _initial_watermark(boundary: datetime) -> datetime:
+    # Naive database timestamps (e.g. SQLite) cannot be compared to UTC-aware EPOCH.
+    return EPOCH if boundary.utcoffset() is not None else EPOCH.replace(tzinfo=None)
+
+
 def _marts_table(metadata: MetaData, schema_name: str | None) -> Table:
     return Table(
         MARTS_TABLE, metadata,
@@ -360,9 +365,9 @@ class MartLoop:
         full_rebuild = rebuild_requested or cursor is not None
 
         stored_watermark = self.tracker.watermark(self._mart_name, schema=self._mart_schema or "")
-        watermark = stored_watermark if stored_watermark is not None else EPOCH
-
         next_watermark = self._safe_boundary()
+        watermark = stored_watermark if stored_watermark is not None else (
+            EPOCH if full_rebuild else _initial_watermark(next_watermark))
         if not full_rebuild:
             if next_watermark <= watermark:
                 # A merge that started before our watermark is still running: nothing is settled yet.
@@ -533,9 +538,9 @@ class MartLoop:
         boundary = self._rebuild_boundary()
         if boundary is not None:
             watermark = max(watermark, boundary) if watermark is not None else boundary
-        if watermark is None:
-            watermark = EPOCH
         next_watermark = self._safe_boundary()
+        if watermark is None:
+            watermark = _initial_watermark(next_watermark)
         if next_watermark <= watermark:
             return
         if not self._sources_changed(watermark):

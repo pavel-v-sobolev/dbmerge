@@ -21,6 +21,16 @@ def reset_process_stop():
     reset_stop()
 
 
+def test_initial_watermark_matches_tracking_clock_awareness():
+    from datetime import datetime, timedelta, timezone
+    from dbmerge.mart import EPOCH, _initial_watermark
+
+    naive = datetime(2026, 1, 1)
+    aware = naive.replace(tzinfo=timezone(timedelta(hours=3)))
+    assert _initial_watermark(naive) == EPOCH.replace(tzinfo=None) < naive
+    assert _initial_watermark(aware) == EPOCH < aware
+
+
 @pytest.mark.parametrize("dialect_name", ["mssql", "oracle"])
 def test_marts_boolean_default_uses_dialect_literal(dialect_name):
     import importlib
@@ -530,7 +540,7 @@ def test_mart_runs_when_source_changed(engine, tracker, caplog):
     caplog.set_level('INFO', logger='dbmerge')
     assert mart.run_if_pending() is True
     assert len(seen) == 1 and seen[0].full_rebuild is False
-    assert seen[0].watermark == EPOCH
+    assert seen[0].watermark.replace(tzinfo=None) == EPOCH.replace(tzinfo=None)
 
     assert mart.run_if_pending() is False          # nothing new since
     assert len(seen) == 1
