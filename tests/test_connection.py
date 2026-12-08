@@ -4,7 +4,7 @@ import uuid
 import pytest
 from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.pool import NullPool
 
 from conftest import engines, make_engine
@@ -262,12 +262,19 @@ def test_external_transaction_failure_and_validation_leave_caller_work(engine_na
         for value in (True, False):
             with pytest.raises(IncorrectParameter, match='commit_all_steps'):
                 DBMerge(con=conn, table_name='target', data=data, commit_all_steps=value)
-        with pytest.raises(IntegrityError):
+        # Drivers don't all use the same DB-API exception subclass for CHECK violations.
+        with pytest.raises(DBAPIError) as error:
             with DBMerge(con=conn, table_name='target', data=data) as merge:
                 stage = merge.temp_table.name
                 with pytest.raises(IncorrectParameter, match='commit_all_steps'):
                     merge.exec(commit_all_steps=False)
                 merge.exec(bulk_load=False)
+        original = error.value.orig
+        if conn.dialect.driver == 'pg8000':
+            sqlstate = original.args[0]['C']
+        else:
+            sqlstate = getattr(original, 'sqlstate', None) or original.pgcode
+        assert sqlstate == '23514'
         assert conn.get_transaction() is transaction and transaction.is_active
         assert conn.get_nested_transaction() is None
         assert not inspect(conn).has_table(stage)

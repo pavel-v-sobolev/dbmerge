@@ -16,12 +16,10 @@ jobs:
       fail-fast: false
       matrix:
         suite: [merge, tracking]
-        include:
-          - {engine: mssql, sqlalchemy: '2.0'}           # pyodbc
-          - {engine: mssql, sqlalchemy: '2.1'}
-          - {engine: mssql-pymssql, sqlalchemy: '2.0'}
-          - {engine: mssql-pymssql, sqlalchemy: '2.1'}
-          - {engine: mssql-python, sqlalchemy: '2.1'}    # its dialect exists from SQLAlchemy 2.1 on
+        engine: [mssql, mssql-pymssql, mssql-python]     # mssql is pyodbc
+        sqlalchemy: ['2.0', '2.1']
+        exclude:
+          - {engine: mssql-python, sqlalchemy: '2.0'}   # its dialect exists from SQLAlchemy 2.1 on
 
     services:
       mssql:
