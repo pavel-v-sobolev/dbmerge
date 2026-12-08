@@ -109,7 +109,6 @@ enable deletion for a partial snapshot without a `delete_condition`.
 ## Key Features
 
 - **Portable API:** The same merge workflow runs across supported backends. Column types, transaction guarantees and native loaders vary by database.
-- **Caller-owned transactions (since 2.9.0):** Pass an open SQLAlchemy connection as `con=` to merge into an existing PostgreSQL or SQLite target inside your transaction. See [connection and transaction requirements](https://github.com/pavel-v-sobolev/dbmerge/blob/main/DOCUMENTATION.md#using-an-existing-connection).
 - **Set-based writes:** Loads a staging table and reconciles rows in bulk; the loader and staging lifetime depend on the backend.
 - **Smart Deletion:** Supports scoped deletion. You can pass a SQLAlchemy logical expression to delete missing data only within a specific timeframe or subset (e.g., updating only a single month).
 - **Auto-Schema Management:** Automatically creates missing tables or columns in the database.
