@@ -77,7 +77,8 @@ def test_cockroach_retry_retries_whole_merge_and_resets_statistics(monkeypatch):
     class FakeMerge:
         engine = FakeEngine()
         conn = FakeConnection()
-        temp_table = type('TempTable', (), {'name': 'staging', 'schema': None})()
+        source_table = None
+        temp_table = Table('staging', MetaData())
         total_row_count = inserted_row_count = updated_row_count = deleted_row_count = 9
         total_time = temp_insert_time = insert_time = update_time = delete_time = 9
 
@@ -91,6 +92,7 @@ def test_cockroach_retry_retries_whole_merge_and_resets_statistics(monkeypatch):
             self.created = True
 
     merge = FakeMerge()
+    staging_metadata = merge.temp_table.metadata
     monkeypatch.setattr(cockroach_retry, 'MAX_RETRIES', 1)
     monkeypatch.setattr(cockroach_retry.time, 'sleep', lambda _: None)
     calls = []
@@ -104,7 +106,47 @@ def test_cockroach_retry_retries_whole_merge_and_resets_statistics(monkeypatch):
     assert cockroach_retry.execute_merge(merge, run_steps) == 'complete'
     assert len(calls) == 2
     assert merge.created
-    assert merge.total_row_count == merge.inserted_row_count == 0
+    assert 'staging' not in staging_metadata.tables
+    assert merge.total_row_count == 9
+    assert merge.inserted_row_count == merge.updated_row_count == merge.deleted_row_count == 0
+
+
+@pytest.mark.parametrize('engine_name', [name for name in engines if name.startswith('cockroachdb')])
+def test_cockroach_retry_reloads_input_before_marking_missing_rows(engine_name, monkeypatch):
+    class PgError(Exception):
+        sqlstate = '40001'
+
+    engine = make_engine(engine_name)
+    name = 'retry_mark_input'
+    drop_table_if_exists(engine, name, schema='target')
+    try:
+        rows = [{'id': 1, 'qty': 10}, {'id': 2, 'qty': 20}]
+        with dbmerge(engine=engine, table_name=name, schema='target', data=rows,
+                     key=['id'], delete_mark_field='deleted') as merge:
+            merge.exec()
+        # Force the retry to reuse the staging name even on a slow runner.
+        monkeypatch.setattr(dbmerge, '_temp_table_timestamp', lambda self: '261208120000')
+        with dbmerge(engine=engine, table_name=name, schema='target', data=pl.DataFrame({'id': [1], 'qty': [11]}),
+                     delete_mode='mark', delete_mark_field='deleted') as merge:
+            update = merge._update_not_matching_data
+            attempts = []
+
+            def update_with_retry():
+                attempts.append(merge.total_row_count)
+                if len(attempts) == 1:
+                    raise DBAPIError.instance('UPDATE', {}, PgError(), Exception)
+                return update()
+
+            monkeypatch.setattr(merge, '_update_not_matching_data', update_with_retry)
+            result = merge.exec(commit_all_steps=False)
+            table = merge.table
+        assert attempts == [1, 1]
+        assert (result.total_row_count, result.updated_row_count, result.deleted_row_count) == (1, 1, 1)
+        with engine.connect() as conn:
+            assert conn.execute(select(table.c.id, table.c.qty, table.c.deleted).order_by(table.c.id)).all() == [
+                (1, 11, False), (2, 20, True)]
+    finally:
+        drop_table_if_exists(engine, name, schema='target')
 
 
 

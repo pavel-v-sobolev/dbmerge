@@ -25,7 +25,10 @@ def _is_retryable(error: BaseException) -> bool:
 
 
 def _reset_statistics(merge):
-    merge.total_row_count = 0
+    # For in-memory sources this is the input size used by the staging loaders.
+    # SQL sources recalculate it when INSERT ... SELECT runs again.
+    if merge.source_table is not None:
+        merge.total_row_count = 0
     merge.inserted_row_count = 0
     merge.updated_row_count = 0
     merge.deleted_row_count = 0
@@ -54,10 +57,15 @@ def execute_merge(merge, run_steps):
                 pass
             # Cockroach staging tables are regular tables, not session-local TEMP tables.
             # Remove the failed attempt's table before creating the replacement.
+            staging = merge.temp_table
             try:
                 merge._drop_temp_table()
             except Exception as cleanup_error:
                 logger.warning(f'Could not drop failed CockroachDB staging table before retry: {cleanup_error}')
+            else:
+                if staging is not None:
+                    # The next attempt can use the same second-based table name.
+                    staging.metadata.remove(staging)
             merge._close_connection()
             merge.conn = merge.engine.connect()
             _reset_statistics(merge)
