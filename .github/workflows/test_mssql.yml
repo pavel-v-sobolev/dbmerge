@@ -85,3 +85,18 @@ jobs:
         with:
           name: mssql-${{ matrix.suite }}-${{ matrix.engine }}-sqlalchemy-${{ matrix.sqlalchemy }}
           path: mssql-pytest.xml
+
+      - name: Annotate failed pytest cases
+        if: ${{ failure() && hashFiles('mssql-pytest.xml') != '' }}
+        run: |
+          uv run --no-sync python - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          for case in ET.parse('mssql-pytest.xml').iter('testcase'):
+              if case.find('failure') is None and case.find('error') is None:
+                  continue
+              name = '::'.join(filter(None, (case.get('classname'), case.get('name'))))
+              # Only publish the test ID; full tracebacks are in the JUnit artifact.
+              name = name.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+              print(f'::error title=Pytest failed::{name}')
+          PY
