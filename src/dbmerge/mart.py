@@ -350,7 +350,9 @@ class MartLoop:
             self._pass_thread = threading.get_ident()
             try:
                 return self._run_pass()
-            except LeaseBusy:
+            except LeaseBusy as exc:
+                _ensure_logger_handler()
+                logger.info("Mart %s: pass skipped because a required lease is busy (%s)", self.name, exc)
                 return False
             finally:
                 try:
@@ -401,6 +403,8 @@ class MartLoop:
             if self._owns_lease:
                 self._lease.ensure(setup_name)
                 if not self._lease.acquire(setup_name):
+                    _ensure_logger_handler()
+                    logger.info("Mart %s: skipped because the lease is busy", setup_name)
                     return False
             try:
                 self.setup(context)
@@ -591,15 +595,24 @@ class MartLoop:
         self._lease.ensure(name)
         options = self.lease_options
         started = time.monotonic()
+        waiting_logged = False
         while not self._lease.acquire(name):
-            if not options.wait_lease or self._stop_requested():
+            if self._stop_requested():
+                return False
+            _ensure_logger_handler()
+            if not options.wait_lease:
+                logger.info("Mart %s: skipped because the lease is busy", name)
                 return False
             delay = options.wait_interval
             if options.wait_timeout is not None:
                 remaining = options.wait_timeout - (time.monotonic() - started)
                 if remaining <= 0:
+                    logger.info("Mart %s: skipped after timing out waiting for the busy lease", name)
                     return False
                 delay = min(delay, remaining)
+            if not waiting_logged:
+                logger.info("Mart %s: waiting for the busy lease", name)
+                waiting_logged = True
             if self._stop_signal.wait(delay):
                 return False
         return True

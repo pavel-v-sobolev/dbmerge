@@ -1002,7 +1002,7 @@ def test_handler_rejects_invalid_lease_configuration(engine, tracker):
         lease.close()
 
 
-def test_busy_merge_does_not_advance_mart_progress(engine, tracker):
+def test_busy_merge_does_not_advance_mart_progress(engine, tracker, caplog):
     from dbmerge import LeaseOptions
     from dbmerge.tracking import _lease_name
     source = 'busy_source'
@@ -1017,7 +1017,10 @@ def test_busy_merge_does_not_advance_mart_progress(engine, tracker):
             merge.exec()  # Even an ignored return must not publish progress.
     loop = MartLoop(engine, tracker, 'busy_mart', [source], process)
     try:
-        assert not loop.run_if_pending()
+        with caplog.at_level('INFO', logger='dbmerge'):
+            assert not loop.run_if_pending()
+        assert any(record.levelname == 'INFO' and record.getMessage().startswith(
+            'Mart busy_mart:changes: pass skipped because a required lease is busy') for record in caplog.records)
         assert tracker.watermark('busy_mart') is None
         assert loop._rebuild_cursor() is None
         lease.release(name)
@@ -1251,7 +1254,7 @@ def test_handler_run_once_rebuild_without_source_changes(engine, tracker, separa
             tracking_engine.dispose()
 
 
-def test_handler_rebuild_busy_lease_keeps_request(engine, tracker):
+def test_handler_rebuild_busy_lease_keeps_request(engine, tracker, caplog):
     from unittest.mock import patch
 
     handler = RecordingHandler(engine, tracker=tracker)
@@ -1259,11 +1262,53 @@ def test_handler_rebuild_busy_lease_keeps_request(engine, tracker):
     name = loop._lease_prefix + ':rebuild'
     try:
         assert loop._lease.acquire(name)
-        with patch('dbmerge.mart.MergeTracker', return_value=tracker):
+        with patch('dbmerge.mart.MergeTracker', return_value=tracker), caplog.at_level('INFO', logger='dbmerge'):
             assert handler.run_once(rebuild=True) is False
+        assert any(record.levelname == 'INFO' and record.getMessage() ==
+                   f'Mart {name}: skipped because the lease is busy' for record in caplog.records)
         assert rebuild_requested(tracker.engine, handler.destination, schema=tracker.schema)
     finally:
         loop._lease.release(name)
+        loop.close()
+
+
+def test_busy_setup_lease_is_logged(engine, tracker, caplog):
+    tracker.exec(lambda: 1, destination='busy_setup_source')
+
+    def unexpected(ctx):
+        pytest.fail('A busy setup lease must prevent callbacks')
+
+    holder = MartLoop(engine, tracker, 'busy_setup_mart', ['busy_setup_source'], unexpected)
+    contender = MartLoop(engine, tracker, 'busy_setup_mart', ['busy_setup_source'], unexpected, setup=unexpected)
+    name = holder._lease_prefix + ':setup'
+    try:
+        holder._lease.ensure(name)
+        assert holder._lease.acquire(name)
+        with caplog.at_level('INFO', logger='dbmerge'):
+            assert not contender.run_if_pending()
+        assert any(record.levelname == 'INFO' and record.getMessage() ==
+                   f'Mart {name}: skipped because the lease is busy' for record in caplog.records)
+    finally:
+        contender.close()
+        holder.close()
+
+
+def test_busy_lease_wait_is_logged_once(engine, tracker, caplog, monkeypatch):
+    from unittest.mock import Mock
+    from dbmerge import LeaseOptions
+
+    loop = MartLoop(engine, tracker, 'waiting_mart', ['orders'], lambda ctx: None,
+                    lease_options=LeaseOptions(wait_lease=True))
+    try:
+        monkeypatch.setattr(loop._lease, 'acquire', Mock(side_effect=[False, False, True]))
+        wait = Mock(return_value=False)
+        monkeypatch.setattr(loop._stop_signal, 'wait', wait)
+        with caplog.at_level('INFO', logger='dbmerge'):
+            assert loop._acquire_pass_lease(loop.name)
+        assert wait.call_count == 2
+        assert sum(record.levelname == 'INFO' and record.getMessage() ==
+                   f'Mart {loop.name}: waiting for the busy lease' for record in caplog.records) == 1
+    finally:
         loop.close()
 
 
