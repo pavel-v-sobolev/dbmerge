@@ -90,13 +90,27 @@ jobs:
         if: ${{ failure() && hashFiles('mssql-pytest.xml') != '' }}
         run: |
           uv run --no-sync python - <<'PY'
+          import re
           import xml.etree.ElementTree as ET
 
           for case in ET.parse('mssql-pytest.xml').iter('testcase'):
-              if case.find('failure') is None and case.find('error') is None:
+              failure = case.find('failure')
+              if failure is None:
+                  failure = case.find('error')
+              if failure is None:
                   continue
               name = '::'.join(filter(None, (case.get('classname'), case.get('name'))))
-              # Only publish the test ID; full tracebacks are in the JUnit artifact.
+              # Publish only known failure markers, not SQL, parameters or raw tracebacks.
+              detail = failure.get('message', '') + '\n' + (failure.text or '')
+              markers = []
+              if re.search(r'deadlock victim|was deadlocked', detail, re.IGNORECASE):
+                  markers.append('SQL Server deadlock victim')
+              for kind in ('OperationalError', 'IntegrityError', 'ProgrammingError',
+                           'TimeoutError', 'BrokenBarrierError', 'AssertionError'):
+                  if re.search(rf'\b{kind}\b', detail):
+                      markers.append(kind)
+              if markers:
+                  name += ' (' + ', '.join(markers) + ')'
               name = name.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
               print(f'::error title=Pytest failed::{name}')
           PY

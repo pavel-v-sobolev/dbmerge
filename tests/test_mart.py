@@ -756,22 +756,28 @@ def test_parallel_mart_registration_creates_one_lease_per_phase(engine, tracker)
     idle = MartLoop(engine, tracker, destination, ['orders'], lambda ctx: None, lease_options=None)
     idle.close()
     start = threading.Barrier(4)
-    attempted = threading.Barrier(4)
 
     def run():
         start.wait(timeout=10)
         loop = MartLoop(engine, tracker, destination, ['orders'], lambda ctx: None)
         try:
-            acquired = loop._lease.acquire(loop.name)
-            # Keep the winner's lease held until all peers have attempted acquisition.
-            attempted.wait(timeout=10)
-            return acquired
-        finally:
+            return loop, loop._lease.acquire(loop.name)
+        except BaseException:
             loop.close()
+            raise
 
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        futures = [executor.submit(run) for _ in range(4)]
-        assert sum(future.result(timeout=25) for future in futures) == 1
+    futures = []
+    try:
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            for _ in range(4):
+                futures.append(executor.submit(run))
+            # Keep successful leases held until all workers are done, even if a peer
+            # fails. A second barrier would mask the peer's error as BrokenBarrierError.
+            assert sum(future.result(timeout=25)[1] for future in futures) == 1
+    finally:
+        for future in futures:
+            if future.exception() is None:
+                future.result()[0].close()
     t = tracker.table
     with engine.connect() as conn:
         rows = conn.execute(select(t.c.schema, t.c.table_name, t.c.scope)
