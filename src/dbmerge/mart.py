@@ -40,7 +40,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from .dbmerge import IncorrectParameter, LeaseOptions, _ensure_logger_handler, logger
 from .lease import (Lease, LeaseHandle, LeaseBusy, MART_LEASE_PREFIX, _mart_lease_options,
-                    _DEFAULT_LEASE_OPTIONS)
+                    _DEFAULT_LEASE_OPTIONS, _retry_mssql_lease_deadlock)
 from .tracking import MergeTracker
 from ._validation import validate_interval
 
@@ -209,6 +209,9 @@ class _MartLease(Lease):
             t.c.id.startswith(self._id_prefix(name), autoescape=True)))
 
     def ensure(self, name: str) -> None:
+        _retry_mssql_lease_deadlock(self.engine, lambda: self._ensure_once(name))
+
+    def _ensure_once(self, name: str) -> None:
         t = self.table
         condition = self._row_condition(name)
         metadata = self._row_metadata(name)
@@ -437,6 +440,9 @@ class MartLoop:
 
     def _write_rebuild_cursor(self, cursor) -> None:
         self._ensure_marts_row()
+        _retry_mssql_lease_deadlock(self.tracker.engine, lambda: self._write_rebuild_cursor_once(cursor))
+
+    def _write_rebuild_cursor_once(self, cursor) -> None:
         table = self._marts_table
         with self.tracker.engine.begin() as conn:
             self._guard_progress(conn)

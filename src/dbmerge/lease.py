@@ -15,17 +15,19 @@ so the caller checks ownership before critical steps.
 from __future__ import annotations
 
 import threading
+import time
 import uuid
 import hashlib
+import re
 from dataclasses import dataclass
 from datetime import timedelta
 
 from sqlalchemy import exists, func, insert, literal_column, or_, select, update
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from .tracking import _coerce_datetime, _now_expr, _heartbeat_engine
-from .dbmerge import IncorrectParameter
+from .dbmerge import IncorrectParameter, logger
 from ._validation import validate_interval
 
 LEASE_HEARTBEAT_PERIOD = 20.0
@@ -36,6 +38,24 @@ LEASE_JOIN_TIMEOUT = 30.0
 LEASE_PREFIX = "lease:"
 MART_LEASE_PREFIX = "mart-lease:"
 _DEFAULT_LEASE_OPTIONS = object()
+
+
+def _retry_mssql_lease_deadlock(engine: Engine, operation):
+    """Retry only lease operations whose transaction has already unwound."""
+    if engine.dialect.name != 'mssql':
+        return operation()
+    for attempt in range(5):
+        try:
+            return operation()
+        except DBAPIError as exc:
+            args = exc.orig.args
+            native_code = args and args[0] == 1205  # pymssql
+            message = str(exc.orig)
+            odbc_code = re.search(r'\b1205\b', message) and 'deadlock victim' in message.lower()
+            if not (native_code or odbc_code) or attempt == 4:
+                raise
+            logger.warning('Retrying lease transaction after SQL Server deadlock (attempt %s)', attempt + 1)
+            time.sleep(0.05 * 2 ** attempt)
 
 
 class LeaseLost(RuntimeError):
@@ -185,20 +205,23 @@ class Lease:
                 raise IncorrectParameter("Cannot acquire a closed lease")
             if name in self._held:
                 return False
-            t = self.table
             token = self._new_token(name)
-            with self.engine.begin() as conn:
-                now = _coerce_datetime(conn.scalar(select(_now_expr(self.engine))))
-                result = conn.execute(update(t).where(
-                    self._row_condition(name),
-                    or_(t.c.owner.is_(None), t.c.heartbeat_at < now - timedelta(seconds=self.ttl)))
-                    .values(owner=self.owner, heartbeat_at=now, **self._acquisition_values(name, token)))
-            if result.rowcount:
+            if _retry_mssql_lease_deadlock(self.engine, lambda: self._try_acquire(name, token)):
                 self._held.add(name)
                 self._tokens[name] = token
                 self._ensure_heartbeat()
                 return True
             return False
+
+    def _try_acquire(self, name: str, token: str) -> bool:
+        t = self.table
+        with self.engine.begin() as conn:
+            now = _coerce_datetime(conn.scalar(select(_now_expr(self.engine))))
+            result = conn.execute(update(t).where(
+                self._row_condition(name),
+                or_(t.c.owner.is_(None), t.c.heartbeat_at < now - timedelta(seconds=self.ttl)))
+                .values(owner=self.owner, heartbeat_at=now, **self._acquisition_values(name, token)))
+            return bool(result.rowcount)
 
     def handle(self, name: str) -> LeaseHandle:
         with self._lock:

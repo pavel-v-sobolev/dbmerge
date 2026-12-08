@@ -743,6 +743,12 @@ class MergeTracker:
         When a lease is supplied, lock/check/renew its row in the same transaction. This guards
         progress publication, not arbitrary destination writes (which still require idempotence).
         """
+        from .lease import _retry_mssql_lease_deadlock
+
+        _retry_mssql_lease_deadlock(self.engine, lambda: self._mark_watermark_once(
+            table_name, watermark, schema, lease_handle))
+
+    def _mark_watermark_once(self, table_name, watermark, schema, lease_handle) -> None:
         key = "watermark:" + self._change_key(table_name, schema, None)[7:61]
         t = self.table
         with self.engine.begin() as conn:

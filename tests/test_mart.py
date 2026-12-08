@@ -747,6 +747,35 @@ def test_legacy_mart_lease_is_normalized_without_interrupting_its_owner(engine, 
         loop.close()
 
 
+@pytest.mark.parametrize(('dialect', 'args', 'attempts'), [
+    ('mssql', (1205, b'Transaction was deadlocked'), 5),
+    ('mssql', ('40001', 'Transaction was chosen as the deadlock victim. (1205)'), 5),
+    ('mssql', ('40001', 'Serialization failure'), 1),
+    ('mssql', (1222, b'Lock request time out period exceeded'), 1),
+    ('postgresql', (1205, b'Transaction was deadlocked'), 1),
+])
+def test_lease_deadlock_retry_is_specific_and_bounded(dialect, args, attempts, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from sqlalchemy.exc import DBAPIError
+    from dbmerge.lease import _retry_mssql_lease_deadlock
+
+    engine = SimpleNamespace(dialect=SimpleNamespace(name=dialect))
+    exc = DBAPIError(None, None, Exception(*args))
+    sleep = Mock()
+    monkeypatch.setattr('dbmerge.lease.time.sleep', sleep)
+    operation = Mock(side_effect=exc)
+    with pytest.raises(DBAPIError) as raised:
+        _retry_mssql_lease_deadlock(engine, operation)
+    assert raised.value is exc
+    assert operation.call_count == attempts
+    assert sleep.call_count == attempts - 1
+    if attempts > 1:
+        operation = Mock(side_effect=[exc, False])
+        assert _retry_mssql_lease_deadlock(engine, operation) is False
+        assert operation.call_count == 2
+
+
 def test_parallel_mart_registration_creates_one_lease_per_phase(engine, tracker):
     from concurrent.futures import ThreadPoolExecutor
     from sqlalchemy import select
