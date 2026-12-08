@@ -292,8 +292,6 @@ class MartLoop:
             heartbeat_engine=tracker.heartbeat_engine)) if self._owns_lease else (
                 lease_handle._lease if lease_handle is not None else None)
         self._stop_signal = threading.Event()
-        if _stop_requested.is_set():
-            self._stop_signal.set()
         self._setup_done = False
         self._next_allowed = 0.0
         self._marts_table: Table | None = None
@@ -309,6 +307,10 @@ class MartLoop:
                 self._lease.close()
             raise
         _all_loops.add(self)
+        # A process-wide stop during database registration can miss this loop
+        # in the registry. Check the flag after publishing the initialized loop.
+        if _stop_requested.is_set():
+            self._stop_signal.set()
 
     def run_forever(self) -> None:
         """Blocking poll loop. Stops on request_stop() and then releases the lease."""

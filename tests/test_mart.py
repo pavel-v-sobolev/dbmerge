@@ -282,6 +282,21 @@ def test_process_stop_reaches_direct_and_future_loops(engine, tracker):
         future.close()
 
 
+def test_process_stop_during_mart_registration_is_not_lost(engine, tracker, monkeypatch):
+    register = MartLoop._ensure_marts_row
+
+    def register_and_stop(loop):
+        register(loop)
+        request_stop()
+
+    monkeypatch.setattr(MartLoop, '_ensure_marts_row', register_and_stop)
+    loop = RecordingHandler(engine, tracker=tracker).loop()
+    try:
+        assert loop._stop_requested()
+    finally:
+        loop.close()
+
+
 def test_scope_filter_does_not_exclude_full_load_from_boundary(engine, tracker):
     from datetime import datetime
     # This tests scope, not expiry. SQLite's second-resolution clock can make a
