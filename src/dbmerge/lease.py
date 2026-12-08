@@ -50,9 +50,13 @@ def _retry_mssql_lease_deadlock(engine: Engine, operation):
         except DBAPIError as exc:
             args = exc.orig.args
             native_code = args and args[0] == 1205  # pymssql
-            message = str(exc.orig)
-            odbc_code = re.search(r'\b1205\b', message) and 'deadlock victim' in message.lower()
-            if not (native_code or odbc_code) or attempt == 4:
+            message = str(exc.orig).lower()
+            odbc_deadlock = 'deadlock victim' in message and re.search(r'\b1205\b', message)
+            # mssql-python forwards the server's diagnostic text without its native code.
+            ddbc_deadlock = (engine.dialect.driver == 'mssqlpython'
+                             and 'was deadlocked on lock resources' in message
+                             and 'chosen as the deadlock victim' in message)
+            if not (native_code or odbc_deadlock or ddbc_deadlock) or attempt == 4:
                 raise
             logger.warning('Retrying lease transaction after SQL Server deadlock (attempt %s)', attempt + 1)
             time.sleep(0.05 * 2 ** attempt)

@@ -747,20 +747,24 @@ def test_legacy_mart_lease_is_normalized_without_interrupting_its_owner(engine, 
         loop.close()
 
 
-@pytest.mark.parametrize(('dialect', 'args', 'attempts'), [
-    ('mssql', (1205, b'Transaction was deadlocked'), 5),
-    ('mssql', ('40001', 'Transaction was chosen as the deadlock victim. (1205)'), 5),
-    ('mssql', ('40001', 'Serialization failure'), 1),
-    ('mssql', (1222, b'Lock request time out period exceeded'), 1),
-    ('postgresql', (1205, b'Transaction was deadlocked'), 1),
+@pytest.mark.parametrize(('dialect', 'driver', 'args', 'attempts'), [
+    ('mssql', 'pymssql', (1205, b'Transaction was deadlocked'), 5),
+    ('mssql', 'pyodbc', ('40001', 'Transaction was chosen as the deadlock victim. (1205)'), 5),
+    ('mssql', 'mssqlpython', ('Driver Error: Serialization failure; DDBC Error: '
+                            'Transaction (Process ID 71) was deadlocked on lock resources with another '
+                            'process and has been chosen as the deadlock victim. Rerun the transaction.',), 5),
+    ('mssql', 'mssqlpython', ('Driver Error: Serialization failure',), 1),
+    ('mssql', 'pyodbc', ('40001', 'Serialization failure'), 1),
+    ('mssql', 'pymssql', (1222, b'Lock request time out period exceeded'), 1),
+    ('postgresql', 'psycopg', (1205, b'Transaction was deadlocked'), 1),
 ])
-def test_lease_deadlock_retry_is_specific_and_bounded(dialect, args, attempts, monkeypatch):
+def test_lease_deadlock_retry_is_specific_and_bounded(dialect, driver, args, attempts, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
     from sqlalchemy.exc import DBAPIError
     from dbmerge.lease import _retry_mssql_lease_deadlock
 
-    engine = SimpleNamespace(dialect=SimpleNamespace(name=dialect))
+    engine = SimpleNamespace(dialect=SimpleNamespace(name=dialect, driver=driver))
     exc = DBAPIError(None, None, Exception(*args))
     sleep = Mock()
     monkeypatch.setattr('dbmerge.lease.time.sleep', sleep)
