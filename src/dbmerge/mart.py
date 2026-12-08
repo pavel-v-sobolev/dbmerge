@@ -34,13 +34,13 @@ from datetime import date, datetime, timezone
 from typing import Any, Callable, Iterable, Iterator
 
 from sqlalchemy import (Boolean, Column, DateTime, MetaData, String, Table, Text, and_, func, inspect,
-                        case, cast, false, insert, literal, or_, schema, select, text, update)
+                        cast, false, insert, literal, or_, schema, select, text, update)
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from .dbmerge import IncorrectParameter, LeaseOptions, _ensure_logger_handler, logger
 from .lease import (Lease, LeaseHandle, LeaseBusy, MART_LEASE_PREFIX, _mart_lease_options,
-                    _DEFAULT_LEASE_OPTIONS, _retry_mssql_lease_deadlock)
+                    _DEFAULT_LEASE_OPTIONS, _retry_lease_deadlock)
 from .tracking import MergeTracker
 from ._validation import validate_interval
 
@@ -138,16 +138,19 @@ def _requeue_legacy_rebuilds(engine, table, columns):
     values = {"full_rebuild_is_required": True, "rebuild_cursor": None}
     if "active_rebuild_periods" in columns:
         legacy.append_column(Column("active_rebuild_periods", Text))
-        values["requested_rebuild_periods"] = case(
-            (legacy.c.full_rebuild_is_required == false(), legacy.c.active_rebuild_periods),
-            else_=legacy.c.requested_rebuild_periods)
         values["active_rebuild_periods"] = None
+
+    unfinished = legacy.c.rebuild_cursor.is_not(None)
 
     def requeue():
         with engine.begin() as conn:
-            conn.execute(update(legacy).where(legacy.c.rebuild_cursor.is_not(None)).values(**values))
+            if "active_rebuild_periods" in columns:
+                # MySQL/MariaDB can read values already assigned earlier in the same UPDATE.
+                conn.execute(update(legacy).where(unfinished, legacy.c.full_rebuild_is_required == false())
+                             .values(requested_rebuild_periods=legacy.c.active_rebuild_periods))
+            conn.execute(update(legacy).where(unfinished).values(**values))
 
-    _retry_mssql_lease_deadlock(engine, requeue)
+    _retry_lease_deadlock(engine, requeue)
 
 
 def _split_name(name) -> tuple[str | None, str]:
@@ -252,7 +255,7 @@ class _MartLease(Lease):
             t.c.id.startswith(self._id_prefix(name), autoescape=True)))
 
     def ensure(self, name: str) -> None:
-        _retry_mssql_lease_deadlock(self.engine, lambda: self._ensure_once(name))
+        _retry_lease_deadlock(self.engine, lambda: self._ensure_once(name))
 
     def _ensure_once(self, name: str) -> None:
         t = self.table
@@ -542,7 +545,7 @@ class MartLoop:
                                                  table.c.rebuild_request == request_token)
                              .values(full_rebuild_is_required=False, requested_rebuild_periods=None))
 
-        _retry_mssql_lease_deadlock(self.tracker.engine, finish)
+        _retry_lease_deadlock(self.tracker.engine, finish)
 
     def _run_increment(self, boundary) -> None:
         """Apply changes that arrived since the mart's watermark (between rebuild blocks)."""
@@ -586,7 +589,7 @@ class MartLoop:
                 self._guard_progress(conn)
                 _advance_watermark(conn, table, self._mart_schema, self._mart_name, value)
 
-        _retry_mssql_lease_deadlock(self.tracker.engine, commit)
+        _retry_lease_deadlock(self.tracker.engine, commit)
 
     def _current_handle(self):
         if self.lease_handle is not None:

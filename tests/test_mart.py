@@ -122,20 +122,25 @@ def test_legacy_marts_table_requeues_unfinished_rebuild(engine, tracker, monkeyp
     try:
         legacy.create(engine)
         with engine.begin() as conn:
-            conn.execute(legacy.insert().values(table_name="mart", schema="business", rebuild_cursor="block-1",
-                                                active_rebuild_periods='[["2026-01-01","2026-02-01"]]',
-                                                full_rebuild_is_required=False))
+            conn.execute(legacy.insert(), [
+                dict(table_name="mart", schema="business", rebuild_cursor="block-1",
+                     active_rebuild_periods='[["2026-01-01","2026-02-01"]]', full_rebuild_is_required=False),
+                dict(table_name="new_request", schema="business", rebuild_cursor="block-1",
+                     active_rebuild_periods='[["2026-01-01","2026-02-01"]]', full_rebuild_is_required=True),
+            ])
         table = _ensure_marts_table(engine, tracker.schema)
         _ensure_marts_table(engine, tracker.schema)  # Repeated startup must be safe.
         assert {"rebuild_request", "requested_rebuild_periods", "watermark"} <= {
             column["name"] for column in inspect(engine).get_columns(name, schema=tracker.schema)}
         with engine.connect() as conn:
-            row = conn.execute(select(table)).one()
-            assert conn.scalar(select(legacy.c.rebuild_cursor)) is None
+            row = conn.execute(select(table).where(table.c.table_name == "mart")).one()
+            assert conn.scalars(select(legacy.c.rebuild_cursor)).all() == [None, None]
             assert row.full_rebuild_is_required
             assert row.rebuild_request is None
             assert row.requested_rebuild_periods == '[["2026-01-01","2026-02-01"]]'
             assert row.watermark is None
+            newer = conn.execute(select(table).where(table.c.table_name == "new_request")).one()
+            assert newer.full_rebuild_is_required and newer.requested_rebuild_periods is None
         request_rebuild(engine, ("business", "mart"), schema=tracker.schema)
         assert rebuild_requested(engine, ("business", "mart"), schema=tracker.schema)
     finally:
@@ -762,13 +767,16 @@ def test_legacy_mart_lease_is_normalized_without_interrupting_its_owner(engine, 
     ('mssql', 'mssqlpython', ('Driver Error: Serialization failure',), 1),
     ('mssql', 'pyodbc', ('40001', 'Serialization failure'), 1),
     ('mssql', 'pymssql', (1222, b'Lock request time out period exceeded'), 1),
+    ('mysql', 'pymysql', (1213, 'Deadlock found when trying to get lock'), 5),
+    ('mariadb', 'mariadbconnector', ('Deadlock found when trying to get lock; try restarting transaction',), 5),
+    ('mysql', 'mysqlconnector', (1205, 'Lock wait timeout exceeded'), 1),
     ('postgresql', 'psycopg', (1205, b'Transaction was deadlocked'), 1),
 ])
 def test_lease_deadlock_retry_is_specific_and_bounded(dialect, driver, args, attempts, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
     from sqlalchemy.exc import DBAPIError
-    from dbmerge.lease import _retry_mssql_lease_deadlock
+    from dbmerge.lease import _retry_lease_deadlock
 
     engine = SimpleNamespace(dialect=SimpleNamespace(name=dialect, driver=driver))
     exc = DBAPIError(None, None, Exception(*args))
@@ -776,13 +784,13 @@ def test_lease_deadlock_retry_is_specific_and_bounded(dialect, driver, args, att
     monkeypatch.setattr('dbmerge.lease.time.sleep', sleep)
     operation = Mock(side_effect=exc)
     with pytest.raises(DBAPIError) as raised:
-        _retry_mssql_lease_deadlock(engine, operation)
+        _retry_lease_deadlock(engine, operation)
     assert raised.value is exc
     assert operation.call_count == attempts
     assert sleep.call_count == attempts - 1
     if attempts > 1:
         operation = Mock(side_effect=[exc, False])
-        assert _retry_mssql_lease_deadlock(engine, operation) is False
+        assert _retry_lease_deadlock(engine, operation) is False
         assert operation.call_count == 2
 
 

@@ -526,7 +526,7 @@ class MergeTracker:
 
     def _migrate_watermarks(self):
         """Move legacy progress without dropping a column from existing journals."""
-        from .lease import _retry_mssql_lease_deadlock
+        from .lease import _retry_lease_deadlock
         from .mart import _advance_watermark, _ensure_marts_table, _ensure_state_row
 
         t = self.table
@@ -557,7 +557,7 @@ class MergeTracker:
                     if cleared.rowcount:
                         _advance_watermark(conn, marts, row.schema, row.table_name, row.watermark)
 
-            _retry_mssql_lease_deadlock(self.engine, move)
+            _retry_lease_deadlock(self.engine, move)
 
     def _abandon(self, row_id: str) -> None:
         """Stop refreshing the row after a failed merge. The row stays, finished_at stays NULL."""
@@ -777,7 +777,7 @@ class MergeTracker:
         When a lease is supplied, lock/check/renew its row in the same transaction. This guards
         progress publication, not arbitrary destination writes (which still require idempotence).
         """
-        from .lease import _retry_mssql_lease_deadlock
+        from .lease import _retry_lease_deadlock
         from .mart import _advance_watermark, _ensure_marts_table, _ensure_state_row
 
         table = _ensure_marts_table(self.engine, self.schema)
@@ -792,7 +792,7 @@ class MergeTracker:
                     lease_handle.guard_progress(conn)
                 _advance_watermark(conn, table, schema, table_name, watermark)
 
-        _retry_mssql_lease_deadlock(self.engine, commit)
+        _retry_lease_deadlock(self.engine, commit)
 
     # ------------------------------------------------------------------ lease
 

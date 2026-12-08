@@ -40,25 +40,32 @@ MART_LEASE_PREFIX = "mart-lease:"
 _DEFAULT_LEASE_OPTIONS = object()
 
 
-def _retry_mssql_lease_deadlock(engine: Engine, operation):
-    """Retry only lease operations whose transaction has already unwound."""
-    if engine.dialect.name != 'mssql':
+def _retry_lease_deadlock(engine: Engine, operation):
+    """Retry only internal transactions whose deadlock has already unwound them."""
+    dialect = engine.dialect.name
+    if dialect not in ('mssql', 'mysql', 'mariadb'):
         return operation()
     for attempt in range(5):
         try:
             return operation()
         except DBAPIError as exc:
             args = exc.orig.args
-            native_code = args and args[0] == 1205  # pymssql
             message = str(exc.orig).lower()
-            odbc_deadlock = 'deadlock victim' in message and re.search(r'\b1205\b', message)
-            # mssql-python forwards the server's diagnostic text without its native code.
-            ddbc_deadlock = (engine.dialect.driver == 'mssqlpython'
-                             and 'was deadlocked on lock resources' in message
-                             and 'chosen as the deadlock victim' in message)
-            if not (native_code or odbc_deadlock or ddbc_deadlock) or attempt == 4:
+            if dialect == 'mssql':
+                native_code = args and args[0] == 1205  # pymssql
+                odbc_deadlock = 'deadlock victim' in message and re.search(r'\b1205\b', message)
+                # mssql-python forwards the server's diagnostic text without its native code.
+                ddbc_deadlock = (engine.dialect.driver == 'mssqlpython'
+                                 and 'was deadlocked on lock resources' in message
+                                 and 'chosen as the deadlock victim' in message)
+                deadlock = native_code or odbc_deadlock or ddbc_deadlock
+            else:
+                deadlock = (getattr(exc.orig, 'errno', None) == 1213
+                            or bool(args and args[0] == 1213)
+                            or 'deadlock found when trying to get lock' in message)
+            if not deadlock or attempt == 4:
                 raise
-            logger.warning('Retrying lease transaction after SQL Server deadlock (attempt %s)', attempt + 1)
+            logger.warning('Retrying lease transaction after %s deadlock (attempt %s)', dialect, attempt + 1)
             time.sleep(0.05 * 2 ** attempt)
 
 
@@ -210,7 +217,7 @@ class Lease:
             if name in self._held:
                 return False
             token = self._new_token(name)
-            if _retry_mssql_lease_deadlock(self.engine, lambda: self._try_acquire(name, token)):
+            if _retry_lease_deadlock(self.engine, lambda: self._try_acquire(name, token)):
                 self._held.add(name)
                 self._tokens[name] = token
                 self._ensure_heartbeat()
