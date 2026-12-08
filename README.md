@@ -172,7 +172,7 @@ Read [Data Loss Risks](https://github.com/pavel-v-sobolev/dbmerge/blob/main/DOCU
 Beyond a single merge, DBMerge ships two optional layers that turn merges into a coordinated pipeline:
 
 - **`MergeTracker`** (`dbmerge.tracking`) journals opted-in writes. Consumers can ask whether a table changed since a timestamp (`is_changed_since`), inspect its last finished operation (`last_merge`), or bound their progress while a tracked writer is active (`safe_boundary`).
-- **`MartLoop`** (`dbmerge.mart`) registers a derived table (a *mart*), performs an initial rebuild without requiring a journal change, then refreshes it when its declared sources change. Sources must be ready before enabling the loop.
+- **`MartLoop`** (`dbmerge.mart`) registers a derived table (a *mart*) and refreshes it when its declared sources have tracked changes, including on first run. Full rebuilds require an explicit request; interrupted rebuilds resume from the saved cursor.
 
 See [Tracking and Marts](https://github.com/pavel-v-sobolev/dbmerge/blob/main/TRACKING_AND_MARTS.md) for the full reference and [examples/product_daily_sales.py](https://github.com/pavel-v-sobolev/dbmerge/blob/main/examples/product_daily_sales.py) for a ready-to-run template.
 

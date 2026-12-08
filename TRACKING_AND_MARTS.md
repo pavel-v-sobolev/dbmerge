@@ -302,18 +302,17 @@ call `setup` or the calculation, require a physical destination table, reset an
 existing watermark, or overwrite a rebuild request/cursor/boundary. Creating a
 `MartHandler` alone does not register it; `loop()`, `run_once()` and `run_forever()` do.
 
-**First run:** no saved watermark means a full rebuild, even if sources were loaded
-outside the tracker and the change journal is empty. Empty sources can initialize
-successfully too. Sources must be ready before enabling the loop: registration,
-source readiness and successful initialization are separate states. An error does
-not publish a successful watermark. This differs from 2.5.0, which could wait for
-a source change; plan the initial rebuild load when deploying the new behavior.
+**First run:** a missing watermark does not trigger a rebuild. The loop stays idle
+until the tracker reports a source change, then calls `process_changes` with `EPOCH`
+as the starting watermark. To populate a mart immediately from sources loaded
+outside the tracker, explicitly use `mart.run_once(rebuild=True)` or `request_rebuild()`.
+Sources must be ready before processing starts. An error does not publish a watermark.
 
 Each pass (every `poll_interval` seconds):
 
 1. Recovers abandoned merges (`recover_abandoned`).
 2. Reads saved progress, the rebuild request and cursor, and the current source boundary.
-3. For incremental work, skips the pass if the boundary has not advanced or no source has changed since the saved watermark. Initial, requested and resumed rebuilds do not require a change signal.
+3. For incremental work, skips the pass if the boundary has not advanced or no source has changed since the watermark (or `EPOCH` when missing). Requested and resumed rebuilds do not require a source change.
 4. Claims the pass lease if configured and rechecks progress before starting work. Leases coordinate cooperating workers but are not a fencing guarantee for all writes.
 5. Runs the rebuild or `process_changes(ctx)` and saves progress after successful work.
 
@@ -344,7 +343,7 @@ class MartContext:
     sources: frozenset[tuple[str | None, str]]
     watermark: datetime        # where to read changes from
     next_watermark: datetime   # where to move the watermark on success (not a read cap)
-    full_rebuild: bool         # True during an initial, requested, or resumed rebuild
+    full_rebuild: bool         # True during a requested or resumed rebuild
     lease_handle: LeaseHandle | None  # borrowed pass acquisition
     rebuild_from: str | None  # last saved block label, if resuming
 ```
@@ -419,7 +418,7 @@ change and watermark rows are kept independently.
 | `finished_at` | `DateTime(timezone=True)`, NULL | Operation completion or abandoned-operation recovery time. `NULL` on an operation means it has not finished. Watermark rows set this on creation; change and lease rows leave it unset. |
 | `heartbeat_at` | `DateTime(timezone=True)`, NOT NULL | Last liveness mark for an active operation or held lease; used with the relevant TTL to detect abandonment/expiry. On change and watermark rows it is initialized at creation and is not a live-worker heartbeat. For a free lease, the retained timestamp does not indicate ownership. |
 | `changed` | `Boolean`, NULL | Operation result: `True` when rows were inserted, updated or deleted; `False` when no data changed. Recovery conservatively sets it to `True`. Unfinished operations normally have `NULL`. Watermark rows use `False`; change and lease rows do not use it. This is not the durable change timestamp—see `changed_at`. |
-| `watermark` | `DateTime(timezone=True)`, NULL | Successfully processed source boundary for a consumer/destination: where its next incremental window starts. `MartLoop` persists progress in a separate `watermark` row and never moves it backwards. `NULL` means no stored boundary; a mart without a watermark performs an initial full rebuild. It is not the wall-clock finish time. |
+| `watermark` | `DateTime(timezone=True)`, NULL | Successfully processed source boundary for a consumer/destination: where its next incremental window starts. `MartLoop` persists progress in a separate `watermark` row and never moves it backwards. `NULL` means no stored boundary; the first incremental pass starts from `EPOCH`. It is not the wall-clock finish time. |
 
 | `row_kind` | Purpose and lifecycle |
 |---|---|
@@ -448,7 +447,7 @@ handler or overwrite existing progress. The primary key is the pair
 |---|---|---|
 | `table_name` | `String(255)`, composite PK | Mart destination table name or logical identifier. |
 | `schema` | `String(255)`, composite PK | Destination schema. A single space (`" "`) represents no schema so the composite key also works on Oracle, where an empty string becomes `NULL`. This is not the service-table schema. |
-| `full_rebuild_is_required` | `Boolean`, NOT NULL, default `False` | Pending explicit rebuild request. `request_rebuild()` sets it to `True`; starting the matching request clears it without discarding a newer request. `False` does not imply that no rebuild is running: resume state is stored in `rebuild_cursor`. An initial rebuild also runs without this flag when no watermark exists. |
+| `full_rebuild_is_required` | `Boolean`, NOT NULL, default `False` | Pending explicit rebuild request. `request_rebuild()` sets it to `True`; starting the matching request clears it without discarding a newer request. `False` does not imply that no rebuild is running: resume state is stored in `rebuild_cursor`. |
 | `rebuild_cursor` | `String(255)`, NULL | Label of the last successfully completed rebuild block, exposed to the handler as `ctx.rebuild_from`. `NULL` means no active resumable rebuild; `""` means a rebuild has started but no block has finished yet (stored as `" "` on Oracle). Each yielded block label replaces it; successful completion clears it. |
 | `rebuild_request` | `String(36)`, NULL | UUID of the latest explicit rebuild request. Distinguishes a request being started from a newer request arriving concurrently, so the newer one is not lost. `NULL` before any explicit request; a retained token is not itself a pending-request flag. |
 | `rebuild_boundary` | `DateTime(timezone=True)`, NULL | Safe source boundary captured when a rebuild starts. Retained across interruptions so resuming does not move that rebuild's boundary; used to commit progress on completion. This is a source-processing boundary, not a completion timestamp. |
@@ -593,8 +592,8 @@ disposing their engines. The continuous `examples/runner_marts.py` stops and joi
 closes the tracker, then disposes the engine. The ClickHouse example
 uses a PostgreSQL tracker because ClickHouse cannot store the journal.
 A single pass returns `True` if work ran, otherwise `False`, and propagates errors to the debugger.
-The loop releases its lease on exit. Engines remain caller-owned. An initialized
-incremental pass without source changes does nothing; the first pass rebuilds.
+The loop releases its lease on exit. Engines remain caller-owned. An incremental
+pass without tracked source changes does nothing, even on the first run.
 Sources and ClickHouse's external PostgreSQL mapping must already exist.
 Use `mart.run_forever()` for continuous operation.
 
@@ -608,6 +607,10 @@ The parent assigns `scope="changes"` while processing changes and `scope="rebuil
 while iterating rebuild blocks, including writes through `ctx.tracker.exec_merge(...)`.
 Between rebuild blocks, incremental writes are labelled `changes`, then the scope
 returns to `rebuild`. Scopes are execution-context-local even with a shared tracker.
+The loop logs `Change block started` at INFO before invoking the incremental handler.
+The examples log `Rebuild block started` with the month before starting each write.
+Custom rebuild generators can log their block labels through `ctx.logger` before writing;
+the loop only receives a label after that block has committed.
 
 The examples use literal table names, raw SQL DDL and an aggregate view.
 PostgreSQL reads orders directly; ClickHouse uses a rows view to normalize the

@@ -7,8 +7,9 @@ machinery and leaves only the calculation to a ``process_changes`` callable:
 * it claims the destination through a lease to coordinate competing processes;
 * it reads its watermark (the boundary of its last successful run) and the safe upper boundary of
   its sources;
-* without a watermark it initializes the mart, even with an empty change journal;
-* after initialization it runs ``process_changes`` when sources changed since the watermark.
+* it runs ``process_changes`` when sources changed since the watermark, or since EPOCH
+  if there is no saved watermark;
+* it rebuilds only on an explicit request or when resuming an interrupted rebuild.
 
 The decision is made from durable last-change timestamps, not from an ephemeral signal.
 A later no-op does not erase an earlier change. ``process_changes`` must be
@@ -37,7 +38,7 @@ from sqlalchemy import (Boolean, Column, DateTime, MetaData, String, Table, and_
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
-from .dbmerge import IncorrectParameter, LeaseOptions, logger
+from .dbmerge import IncorrectParameter, LeaseOptions, _ensure_logger_handler, logger
 from .lease import (Lease, LeaseHandle, LeaseBusy, MART_LEASE_PREFIX, _mart_lease_options,
                     _DEFAULT_LEASE_OPTIONS)
 from .tracking import MergeTracker
@@ -152,7 +153,7 @@ class MartContext:
     sources: frozenset[tuple[str | None, str]]    # (schema, table) of each source
     watermark: datetime        # where to read changes from (EPOCH on the first run)
     next_watermark: datetime   # the watermark to record on success (the sources' safe upper boundary)
-    full_rebuild: bool         # initial, requested, or resumed rebuild
+    full_rebuild: bool         # requested or resumed rebuild
     rebuild_from: str | None = None  # last completed rebuild block, None when not resuming
     lease_handle: LeaseHandle | None = None
     logger: Any = logger       # the dbmerge logger, for the handler's own messages
@@ -233,7 +234,7 @@ class _MartLease(Lease):
 
 
 class MartLoop:
-    """Register a mart, initialize it, then refresh it when its sources change."""
+    """Register a mart, refresh it on tracked changes, and honor rebuild requests."""
 
     def __init__(self, engine: Engine, tracker: MergeTracker, destination: str | tuple[str | None, str],
                  sources: Iterable[str], process_changes: Callable[[MartContext], None],
@@ -356,10 +357,9 @@ class MartLoop:
         cursor = self._rebuild_cursor()
         rebuild_requested = self._rebuild_requested()
         self._observed_request = self._request_token()
-        explicit_rebuild = rebuild_requested or cursor is not None
+        full_rebuild = rebuild_requested or cursor is not None
 
         stored_watermark = self.tracker.watermark(self._mart_name, schema=self._mart_schema or "")
-        full_rebuild = stored_watermark is None or explicit_rebuild
         watermark = stored_watermark if stored_watermark is not None else EPOCH
 
         next_watermark = self._safe_boundary()
@@ -401,6 +401,7 @@ class MartLoop:
                 if self._owns_lease:
                     self._lease.release(setup_name)
 
+        _ensure_logger_handler()
         if full_rebuild:
             self._run_rebuild(context, stored_watermark)
         else:
@@ -467,6 +468,7 @@ class MartLoop:
 
     def _process_changes(self, context):
         with self._operation_scope('changes'):
+            logger.info("Mart %s: Change block started", self.name)
             self.process_changes(context)
 
     def _rebuild_blocks(self, context: MartContext, watermark: datetime | None) -> None:
@@ -487,7 +489,11 @@ class MartLoop:
                                 else_=table.c.full_rebuild_is_required)))
 
         started = time.monotonic()
-        blocks = self.rebuild(context) if self.rebuild is not None else self.process_changes(context)
+        if self.rebuild is None:
+            logger.info("Mart %s: Rebuild block started", self.name)
+            blocks = self.process_changes(context)
+        else:
+            blocks = self.rebuild(context)
         if blocks is None:
             blocks = ()
         try:
@@ -648,8 +654,9 @@ class MartHandler:
 
         The default is a single block: it runs process_changes() and yields "all". Subclasses that rebuild
         in chunks yield one label per committed block; MartLoop saves the label so an interrupted
-        rebuild resumes from the next block.
+        rebuild resumes from the next block. Log the start of each custom block before writing it.
         """
+        ctx.logger.info("Mart %s: Rebuild block started (all)", _mart_lease_label(ctx.destination))
         self.process_changes(ctx)
         yield "all"
 

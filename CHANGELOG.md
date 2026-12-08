@@ -7,6 +7,10 @@ All notable changes to DBMerge. The format follows [Keep a Changelog](https://ke
 ### Added
 - `DBMerge(con=...)` accepts a SQLAlchemy engine or an open connection. Existing `engine=` calls are unchanged. PostgreSQL and SQLite merges into an existing target can participate in the caller's active transaction. For SQLite, the transaction must already be active in the driver, not just in SQLAlchemy.
 
+### Changed
+- Marts without a saved watermark wait for tracked source changes and then run incrementally from `EPOCH`. Full rebuilds require an explicit request; interrupted rebuilds still resume automatically.
+- Log `Change block started` before incremental processing and `Rebuild block started` before default rebuilds and monthly writes in the PostgreSQL and ClickHouse examples.
+
 ## [2.8.0] - 2026-12-01
 
 ### Changed

@@ -105,6 +105,8 @@ class ProductDailySales(MartHandler):
                 continue
             ends = date(period.year + 1, 1, 1) if period.month == 12 else date(
                 period.year, period.month + 1, 1)
+            ctx.logger.info('Mart %s: Rebuild block started (%s)',
+                            '.'.join(part for part in ctx.destination if part is not None), label)
             with DBMerge(ctx.engine, tracker=ctx.tracker, lease_handle=ctx.lease_handle,
                          table_name='product_daily_sales', schema=schema,
                          source_table_name='product_daily_sales_view', source_schema=schema,

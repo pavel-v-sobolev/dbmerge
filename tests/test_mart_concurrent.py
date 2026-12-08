@@ -34,7 +34,7 @@ def postgres_engine(request):
     return make_engine(request.param)
 
 
-def test_two_processes_register_and_initialize_without_change_signal(postgres_engine):
+def test_two_processes_register_and_process_first_change(postgres_engine):
     """Live DDL/row races and the first-pass lease, not a mocked inspector."""
     import subprocess
     import tempfile
@@ -59,7 +59,7 @@ with MergeTracker(engine, schema=schema, heartbeat_ttl=30) as tracker:
         with engine.begin() as conn:
             conn.execute(text('INSERT INTO "' + schema + '".calls DEFAULT VALUES'))
         time.sleep(.3)
-    loop = MartLoop(engine, tracker, ('business', 'logical_mart'), ['untracked_source'], process)
+    loop = MartLoop(engine, tracker, ('business', 'logical_mart'), ['source'], process)
     try:
         print('ran=' + str(loop.run_if_pending()), flush=True)
     finally:
@@ -70,6 +70,8 @@ engine.dispose()
         conn.execute(text(f'CREATE SCHEMA "{schema}"'))
         conn.execute(text(f'CREATE TABLE "{schema}".calls (id integer GENERATED ALWAYS AS IDENTITY)'))
     try:
+        with MergeTracker(postgres_engine, schema=schema) as tracker:
+            tracker.exec(lambda: 1, destination='source')
         with tempfile.TemporaryDirectory() as directory:
             processes = [subprocess.Popen(
                 [sys.executable, '-c', script, postgres_engine.url.render_as_string(hide_password=False),
@@ -229,7 +231,7 @@ def test_changes_finish_before_full_and_stale_snapshot_is_skipped(concurrent, ac
     assert totals(full) == expected
 
 
-def test_full_resumes_months_and_preserves_changes_progress(concurrent):
+def test_full_resumes_months_and_preserves_changes_progress(concurrent, caplog):
     orders, changes, full, change_loop, full_loop, tracker, write = concurrent
     write(insert(orders).values([
         dict(Order=1, Date=DAY, Product=1, Amount=10),
@@ -256,12 +258,15 @@ def test_full_resumes_months_and_preserves_changes_progress(concurrent):
             return original(ctx, starts, ends)
 
         interruption = patch.object(full, '_read_month', side_effect=fail_second)
-    with interruption:
+    with interruption, caplog.at_level('INFO', logger='dbmerge'):
         with pytest.raises(RuntimeError, match='interrupted'):
             full_loop.run_if_pending()
     assert full_loop._rebuild_cursor() == '2026-01'
-    assert full_loop.run_if_pending()
+    with caplog.at_level('INFO', logger='dbmerge'):
+        assert full_loop.run_if_pending()
     assert full_loop._rebuild_cursor() is None
+    assert [message.rsplit(' ', 1)[-1] for message in caplog.messages
+            if 'Rebuild block started' in message] == ['(2026-01)', '(2026-02)']
     assert tracker.watermark(changes.destination[1], schema=changes.destination[0]) == before
 
 
@@ -290,6 +295,7 @@ def test_sql_variant_writes_through_dbmerge_with_full_guard(concurrent):
     if not isinstance(full, ProductDailySales):
         pytest.skip('SQL-specific conditions contract')
     write(insert(orders).values(Order=1, Date=DAY, Product=1, Amount=10), 'full_load')
+    request_rebuild(full.engine, full.destination, schema=tracker.schema)
     with patch.object(tracker, 'exec_merge', wraps=tracker.exec_merge) as execute:
         assert full_loop.run_if_pending()
         assert execute.call_count == 1
