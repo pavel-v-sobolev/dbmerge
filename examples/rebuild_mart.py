@@ -1,7 +1,7 @@
 """One-off full rebuild: python examples/rebuild_mart.py.
 
 Configure the connection first. Sources must already exist. An interrupted rebuild
-resumes its saved cursor. If another worker owns the lease, the request stays
+starts over on the next pass. If another worker owns the lease, the request stays
 pending; this script does not wait for that worker to finish.
 """
 

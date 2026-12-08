@@ -70,7 +70,7 @@ def test_whole_handler_owns_watermark(engine, tracker):
         loop.close()
 
 
-def test_rebuild_request_at_start_boundary_is_retained(engine, tracker, monkeypatch):
+def test_rebuild_request_before_completion_is_retained(engine, tracker, monkeypatch):
     destination = (None, f"starting_{uuid.uuid4().hex[:8]}")
     loop = MartLoop(engine, tracker, destination, ["source"], lambda ctx: None)
     request_rebuild(engine, destination, schema=tracker.schema)
@@ -87,7 +87,7 @@ def test_rebuild_request_at_start_boundary_is_retained(engine, tracker, monkeypa
             requested.set()
 
     def guard_with_concurrent_request(conn):
-        # The old token has been observed, but the rebuild-start UPDATE has not run.
+        # A newer request must survive the old pass's completion UPDATE.
         if not requested.is_set():
             thread = threading.Thread(target=request)
             thread.start()
@@ -106,9 +106,9 @@ def test_rebuild_request_at_start_boundary_is_retained(engine, tracker, monkeypa
         loop.close()
 
 
-def test_legacy_marts_table_migration_preserves_rebuild_state(engine, tracker, monkeypatch):
+def test_legacy_marts_table_requeues_unfinished_rebuild(engine, tracker, monkeypatch):
     import importlib
-    from sqlalchemy import Boolean, Column, MetaData, String, Table, inspect, select
+    from sqlalchemy import Boolean, Column, MetaData, String, Table, Text, inspect, select
     from dbmerge.mart import _ensure_marts_table
 
     name = f"legacy_marts_{uuid.uuid4().hex[:8]}"
@@ -117,21 +117,25 @@ def test_legacy_marts_table_migration_preserves_rebuild_state(engine, tracker, m
                    Column("table_name", String(255), primary_key=True),
                    Column("schema", String(255), primary_key=True),
                    Column("full_rebuild_is_required", Boolean, nullable=False),
-                   Column("rebuild_cursor", String(255)), schema=tracker.schema)
+                   Column("rebuild_cursor", String(255)), Column("active_rebuild_periods", Text),
+                   schema=tracker.schema)
     try:
         legacy.create(engine)
         with engine.begin() as conn:
             conn.execute(legacy.insert().values(table_name="mart", schema="business", rebuild_cursor="block-1",
-                                                full_rebuild_is_required=True))
+                                                active_rebuild_periods='[["2026-01-01","2026-02-01"]]',
+                                                full_rebuild_is_required=False))
         table = _ensure_marts_table(engine, tracker.schema)
         _ensure_marts_table(engine, tracker.schema)  # Repeated startup must be safe.
-        assert {"rebuild_request", "rebuild_boundary"} <= {
+        assert {"rebuild_request", "requested_rebuild_periods", "watermark"} <= {
             column["name"] for column in inspect(engine).get_columns(name, schema=tracker.schema)}
         with engine.connect() as conn:
             row = conn.execute(select(table)).one()
-            assert row.rebuild_cursor == "block-1"
+            assert conn.scalar(select(legacy.c.rebuild_cursor)) is None
             assert row.full_rebuild_is_required
-            assert row.rebuild_request is None and row.rebuild_boundary is None
+            assert row.rebuild_request is None
+            assert row.requested_rebuild_periods == '[["2026-01-01","2026-02-01"]]'
+            assert row.watermark is None
         request_rebuild(engine, ("business", "mart"), schema=tracker.schema)
         assert rebuild_requested(engine, ("business", "mart"), schema=tracker.schema)
     finally:
@@ -139,12 +143,11 @@ def test_legacy_marts_table_migration_preserves_rebuild_state(engine, tracker, m
         legacy.drop(engine, checkfirst=False)
 
 
-def test_rebuild_resumes_in_new_process_after_crash(engine, tracker):
+def test_rebuild_restarts_in_new_process_after_crash(engine, tracker):
     import subprocess
     import sys
     from datetime import datetime
-    from sqlalchemy import select, update
-    from dbmerge.mart import _ensure_marts_table
+    from sqlalchemy import update
 
     destination = f"restart_{uuid.uuid4().hex[:8]}"
     script = """
@@ -154,11 +157,10 @@ from dbmerge import MergeTracker, MartLoop
 engine = create_engine(sys.argv[1])
 tracker = MergeTracker(engine, table_name=sys.argv[2], schema=sys.argv[3] or None)
 def rebuild(ctx):
-    print('cursor=' + str(ctx.rebuild_from), flush=True)
+    print('block-1', flush=True)
+    yield 'block-1'
     if sys.argv[5] == 'crash':
-        yield 'block-1'
         os._exit(74)
-    assert ctx.rebuild_from == 'block-1'
     yield 'block-2'
 loop = MartLoop(engine, tracker, sys.argv[4], ['source'], lambda ctx: None, rebuild=rebuild)
 assert loop.run_if_pending()
@@ -170,22 +172,16 @@ tracker.close()
             tracker.table.name, tracker.schema or "", destination]
     first = subprocess.run(args + ["crash"], capture_output=True, text=True, timeout=30)
     assert first.returncode == 74, first.stderr
-    table = _ensure_marts_table(engine, tracker.schema)
-    with engine.connect() as conn:
-        row = conn.execute(select(table).where(table.c.table_name == destination)).one()
-        assert row.rebuild_cursor == "block-1"
-        boundary = row.rebuild_boundary
-        assert boundary is not None
+    assert rebuild_requested(engine, destination, schema=tracker.schema)
     assert tracker.watermark(destination) is None
     with engine.begin() as conn:
         conn.execute(update(tracker.table).where(tracker.table.c.row_kind == "lease")
                      .values(heartbeat_at=datetime(2000, 1, 1)))
-    second = subprocess.run(args + ["resume"], capture_output=True, text=True, timeout=30)
+    second = subprocess.run(args + ["restart"], capture_output=True, text=True, timeout=30)
     assert second.returncode == 0, second.stderr
-    assert "cursor=block-1" in second.stdout
-    assert tracker.watermark(destination).replace(tzinfo=None) == boundary.replace(tzinfo=None)
-    with engine.connect() as conn:
-        assert conn.scalar(select(table.c.rebuild_cursor).where(table.c.table_name == destination)) is None
+    assert second.stdout.splitlines() == ["block-1"]
+    assert tracker.watermark(destination) is not None
+    assert not rebuild_requested(engine, destination, schema=tracker.schema)
 
 
 def test_disabled_scoped_consumer_catches_up(engine, tracker):
@@ -214,13 +210,13 @@ def test_disabled_scoped_consumer_catches_up(engine, tracker):
         loop.close()
 
 
-def test_rebuild_request_during_active_empty_cursor_is_retained(engine, tracker):
+def test_rebuild_request_during_failing_pass_is_retained(engine, tracker):
     destination = (None, f"repeat_{uuid.uuid4().hex[:8]}")
     fail = [True]
     starts = []
 
     def rebuild(ctx):
-        starts.append(ctx.rebuild_from)
+        starts.append(ctx.full_rebuild)
         if fail[0]:
             fail[0] = False
             request_rebuild(engine, destination, schema=tracker.schema)
@@ -232,13 +228,10 @@ def test_rebuild_request_during_active_empty_cursor_is_retained(engine, tracker)
         request_rebuild(engine, destination, schema=tracker.schema)
         with pytest.raises(RuntimeError, match="before first block"):
             loop.run_if_pending()
-        assert loop._rebuild_cursor() == ""
         assert rebuild_requested(engine, destination, schema=tracker.schema)
-        assert loop.run_if_pending()  # Resume the old rebuild, not consume the new request.
-        assert rebuild_requested(engine, destination, schema=tracker.schema)
-        assert loop.run_if_pending()  # New requested rebuild.
+        assert loop.run_if_pending()
         assert not rebuild_requested(engine, destination, schema=tracker.schema)
-        assert starts == [None, "", None]
+        assert starts == [True, True]
     finally:
         loop.close()
 
@@ -425,7 +418,6 @@ def test_first_pass_without_source_journal(engine, tracker, caplog):
             assert not loop.run_if_pending()
         assert not any('block started' in message for message in caplog.messages)
         assert tracker.watermark(destination) is None
-        assert loop._rebuild_cursor() is None
     finally:
         loop.close()
 
@@ -467,7 +459,7 @@ def test_loop_registers_without_resetting_existing_state(engine, tracker, disabl
         with engine.connect() as conn:
             row = conn.execute(select(table).where(where)).one()
         assert not row.full_rebuild_is_required
-        assert row.rebuild_request is None and row.rebuild_cursor is None
+        assert row.rebuild_request is None
         assert tracker.watermark(destination[1], schema=destination[0]) is None
         if disabled:
             assert not loop.run_if_pending()
@@ -479,15 +471,14 @@ def test_loop_registers_without_resetting_existing_state(engine, tracker, disabl
     boundary = datetime(2000, 1, 1)
     with engine.begin() as conn:
         conn.execute(update(table).where(where).values(full_rebuild_is_required=True,
-                     rebuild_request='existing-token', rebuild_cursor='block-1', rebuild_boundary=boundary))
+                     rebuild_request='existing-token'))
     tracker.mark_watermark(destination[1], boundary, schema=destination[0])
     second = MartLoop(engine, tracker, destination, ['source'], callback, enabled=False)
     try:
         with engine.connect() as conn:
             row = conn.execute(select(table).where(where)).one()
         assert row.full_rebuild_is_required
-        assert row.rebuild_request == 'existing-token' and row.rebuild_cursor == 'block-1'
-        assert row.rebuild_boundary.replace(tzinfo=None) == boundary
+        assert row.rebuild_request == 'existing-token'
         assert tracker.watermark(destination[1], schema=destination[0]).replace(tzinfo=None) == boundary
     finally:
         second.close()
@@ -1041,7 +1032,6 @@ def test_busy_merge_does_not_advance_mart_progress(engine, tracker, caplog):
         assert any(record.levelname == 'INFO' and record.getMessage().startswith(
             'Mart busy_mart:changes: pass skipped because a required lease is busy') for record in caplog.records)
         assert tracker.watermark('busy_mart') is None
-        assert loop._rebuild_cursor() is None
         lease.release(name)
         assert loop.run_if_pending()
         assert tracker.watermark('busy_mart') is not None
@@ -1091,7 +1081,6 @@ def test_borrowed_mart_handle_loss_keeps_progress_and_successor(engine, tracker)
         with pytest.raises(LeaseLost):
             loop.run_if_pending()
         assert tracker.watermark('borrowed_lost_mart') is None
-        assert loop._rebuild_cursor() is None
     finally:
         loop.close()
     lease.handle(name).check()  # Closing the borrower must not release the successor.
@@ -1126,12 +1115,7 @@ def test_rebuild_state_uses_tracking_engine(engine, tracker, tmp_path):
     try:
         request_rebuild(tracker.engine, destination, schema=tracker.schema)
         assert rebuild_requested(tracker.engine, destination, schema=tracker.schema)
-        assert loop._rebuild_requested()
-        assert loop._lease.acquire(loop.name)
-        loop._write_rebuild_cursor("block-1")
-        assert loop._rebuild_cursor() == "block-1"
-        loop._observed_request = loop._request_token()
-        loop._clear_rebuild_request()
+        assert loop.run_if_pending()
         assert not rebuild_requested(tracker.engine, destination, schema=tracker.schema)
         assert not inspect(destination_engine).has_table("dbmerge_marts")
     finally:
@@ -1274,7 +1258,7 @@ def test_handler_run_once_rebuild_without_source_changes(engine, tracker, separa
             tracking_engine.dispose()
 
 
-def test_handler_rebuild_periods_survive_busy_lease_and_resume(engine, tracker):
+def test_handler_rebuild_periods_survive_busy_lease_and_restart(engine, tracker):
     from datetime import date
 
     periods = ((date(2026, 2, 1), date(2026, 2, 3)), (date(2026, 1, 1), date(2026, 1, 2)))
@@ -1284,15 +1268,16 @@ def test_handler_rebuild_periods_survive_busy_lease_and_resume(engine, tracker):
         destination = 'period_mart'
         sources = ['period_source']
 
+        def rebuild_blocks(self, ctx):
+            raise AssertionError('explicit periods must bypass the default plan')
+
         def rebuild(self, ctx):
             assert ctx.full_rebuild and ctx.rebuild_periods == periods
-            if not ctx.rebuild_from:
-                seen.append(ctx.rebuild_periods[0])
-                yield 'first'
-                raise RuntimeError('interrupted')
-            assert ctx.rebuild_from == 'first'
-            seen.append(ctx.rebuild_periods[1])
-            yield 'second'
+            for label, begin, end in self.iter_rebuild_blocks(ctx):
+                seen.append((label, begin, end))
+                yield label
+                if len(seen) == 1:
+                    raise RuntimeError('interrupted')
 
     tracker.exec(lambda: 1, destination='period_source')
     holder = PeriodMart(engine, tracker=tracker).loop()
@@ -1305,7 +1290,8 @@ def test_handler_rebuild_periods_survive_busy_lease_and_resume(engine, tracker):
     with pytest.raises(RuntimeError, match='interrupted'):
         PeriodMart(engine, tracker=tracker).run_once()
     assert PeriodMart(engine, tracker=tracker).run_once()
-    assert seen == list(periods)
+    assert seen == [(f'{begin.isoformat()}..{end.isoformat()}', begin, end)
+                    for begin, end in (periods[0], *periods)]
     assert tracker.watermark('period_mart') is None
     assert not rebuild_requested(engine, 'period_mart', schema=tracker.schema)
 
@@ -1323,7 +1309,7 @@ def test_handler_rebuild_periods_validate_before_enqueuing(engine, tracker):
     assert not rebuild_requested(engine, handler.destination, schema=tracker.schema)
 
 
-def test_full_rebuild_request_does_not_replace_active_periods(engine, tracker):
+def test_full_rebuild_request_supersedes_failed_periods(engine, tracker):
     from datetime import date
 
     periods = ((date(2026, 1, 1), date(2026, 2, 1)),)
@@ -1334,8 +1320,8 @@ def test_full_rebuild_request_does_not_replace_active_periods(engine, tracker):
         sources = ['source']
 
         def rebuild(self, ctx):
-            seen.append((ctx.rebuild_periods, ctx.rebuild_from))
-            if ctx.rebuild_periods is not None and not ctx.rebuild_from:
+            seen.append(ctx.rebuild_periods)
+            if ctx.rebuild_periods is not None:
                 yield 'period'
                 raise RuntimeError('interrupted')
             if ctx.rebuild_periods is None:
@@ -1345,9 +1331,8 @@ def test_full_rebuild_request_does_not_replace_active_periods(engine, tracker):
     with pytest.raises(RuntimeError, match='interrupted'):
         mart.run_once(rebuild_periods=periods)
     assert mart.run_once(rebuild=True)
-    assert rebuild_requested(engine, mart.destination, schema=tracker.schema)
-    assert mart.run_once()
-    assert seen == [(periods, None), (periods, 'period'), (None, None)]
+    assert not rebuild_requested(engine, mart.destination, schema=tracker.schema)
+    assert seen == [periods, None]
 
 
 def test_handler_rebuild_busy_lease_keeps_request(engine, tracker, caplog):
@@ -1519,7 +1504,7 @@ def test_handler_and_request_stop(engine, tracker):
     assert not thread.is_alive()
 
 
-def test_rebuild_blocks_seal_and_resume(engine, tracker):
+def test_rebuild_blocks_restart_from_first_block(engine, tracker):
     seen = []
 
     class M(MartHandler):
@@ -1528,21 +1513,21 @@ def test_rebuild_blocks_seal_and_resume(engine, tracker):
         crash = True
 
         def process_changes(self, ctx):
-            seen.append(("process_changes", ctx.rebuild_from))
+            seen.append("process_changes")
             with _dbmerge(ctx.engine, table_name=ctx.destination[1],
                          data=[{"id": 1}], key=["id"]) as merge:
                 ctx.tracker.exec_merge(merge)
 
         def rebuild(self, ctx):
-            seen.append(("rebuild", ctx.rebuild_from))
-            if not ctx.rebuild_from:
-                with _dbmerge(ctx.engine, table_name=ctx.destination[1],
-                             data=[{"id": 1}], key=["id"]) as merge:
-                    merge.exec()
-                yield "b1"
-                if self.crash:
-                    self.crash = False
-                    raise RuntimeError("simulated crash")
+            seen.append("b1")
+            with _dbmerge(ctx.engine, table_name=ctx.destination[1],
+                         data=[{"id": 1}], key=["id"]) as merge:
+                merge.exec()
+            yield "b1"
+            if self.crash:
+                self.crash = False
+                raise RuntimeError("simulated crash")
+            seen.append("b2")
             with _dbmerge(ctx.engine, table_name=ctx.destination[1],
                          data=[{"id": 2}], key=["id"]) as merge:
                 merge.exec()
@@ -1557,13 +1542,10 @@ def test_rebuild_blocks_seal_and_resume(engine, tracker):
     with pytest.raises(RuntimeError):
         mart.run_if_pending()
 
-    # The watermark was sealed and the cursor survived the crash.
     assert tracker.watermark("mart", schema=_schema(engine) or "") is None
 
-    # Resume: the already-done "b1" block is skipped, then the rebuild finishes.
-    seen.clear()
     assert mart.run_if_pending() is True
-    assert ("rebuild", "b1") in seen
+    assert seen == ["b1", "b1", "b2"]
 
     # A finished rebuild leaves nothing pending.
     assert mart.run_if_pending() is False

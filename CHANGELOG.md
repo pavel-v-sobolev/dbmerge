@@ -5,11 +5,12 @@ All notable changes to DBMerge. The format follows [Keep a Changelog](https://ke
 ## [Unreleased]
 
 ### Added
-- `MartHandler.run_once(rebuild_periods=[(begin, end_exclusive), ...])` requests a resumable rebuild of selected periods without advancing the global watermark. Without explicit periods, the handler keeps its own rebuild partitioning.
+- `MartHandler.run_once(rebuild_periods=[(begin, end_exclusive), ...])` requests a rebuild of selected periods without advancing the global watermark. Without explicit periods, the handler keeps its own rebuild partitioning.
 - `DBMerge(con=...)` accepts a SQLAlchemy engine or an open connection. Existing `engine=` calls are unchanged. PostgreSQL and SQLite merges into an existing target can participate in the caller's active transaction. For SQLite, the transaction must already be active in the driver, not just in SQLAlchemy.
 
 ### Changed
-- Marts without a saved watermark wait for tracked source changes and then run incrementally from `EPOCH`. Full rebuilds require an explicit request; interrupted rebuilds still resume automatically.
+- Store consumer watermarks in `dbmerge_marts`, alongside rebuild state. Stop old workers before upgrading; tracker startup moves legacy watermarks without dropping the old journal column. `MergeTracker.watermark()` and `mark_watermark()` are unchanged.
+- Marts without a saved watermark wait for tracked source changes and then run incrementally from `EPOCH`. Rebuilds require an explicit request. An interrupted rebuild remains pending and starts from its first block on the next pass; block labels are logged, not stored as checkpoints.
 - Log `Change block started` before incremental processing and `Rebuild block started` before default rebuilds and monthly writes in the PostgreSQL and ClickHouse examples.
 
 ## [2.8.0] - 2026-12-01

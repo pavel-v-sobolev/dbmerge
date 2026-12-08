@@ -57,6 +57,19 @@ production credentials. A passing SQLite run does not establish PostgreSQL,
 Oracle, SQL Server or ClickHouse correctness. Some concurrency checks deliberately
 skip unless their supported server engine is selected.
 
+### ClickHouse mart with PostgreSQL
+
+With both test databases running, set the PostgreSQL address as seen by
+**ClickHouse** (which may differ from the address used by pytest):
+
+```bash
+DBMERGE_TEST_ENGINES=clickhouse \
+DBMERGE_TEST_CLICKHOUSE_POSTGRES=postgres:5432 \
+uv run --no-sync pytest -q tests/test_mart_clickhouse.py
+```
+
+Set `DBMERGE_TEST_URL_POSTGRES` if pytest needs a different PostgreSQL URL.
+
 ## Package and release checks
 
 ```bash

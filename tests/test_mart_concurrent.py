@@ -245,7 +245,7 @@ def test_explicit_rebuild_periods_override_months(concurrent):
     assert totals(full) == {(DAY, 1): (10, False), (outside, 1): (20, False)}
 
 
-def test_full_resumes_months_and_preserves_changes_progress(concurrent, caplog):
+def test_full_restarts_months_and_preserves_changes_progress(concurrent, caplog):
     orders, changes, full, change_loop, full_loop, tracker, write = concurrent
     write(insert(orders).values([
         dict(Order=1, Date=DAY, Product=1, Amount=10),
@@ -275,12 +275,11 @@ def test_full_resumes_months_and_preserves_changes_progress(concurrent, caplog):
     with interruption, caplog.at_level('INFO', logger='dbmerge'):
         with pytest.raises(RuntimeError, match='interrupted'):
             full_loop.run_if_pending()
-    assert full_loop._rebuild_cursor() == '2026-01'
+    labels = ['2026-01-01..2026-02-01', '2026-02-01..2026-03-01']
     with caplog.at_level('INFO', logger='dbmerge'):
         assert full_loop.run_if_pending()
-    assert full_loop._rebuild_cursor() is None
     assert [message.rsplit(' ', 1)[-1] for message in caplog.messages
-            if 'Rebuild block started' in message] == ['(2026-01)', '(2026-02)']
+            if 'Rebuild block started' in message] == [f'({label})' for label in labels[:1] + labels]
     assert tracker.watermark(changes.destination[1], schema=changes.destination[0]) == before
 
 
@@ -317,7 +316,8 @@ def test_sql_variant_writes_through_dbmerge_with_full_guard(concurrent):
         kwargs = execute.call_args.kwargs
         assert merge.delete_mode == 'mark'
         assert merge.delete_mark_values == {'Amount': None}
-        assert merge.source_table_name == 'product_daily_sales_view'
+        assert merge.source_query is not None
+        assert merge.source_table_name is None
         assert kwargs['source_condition'] is not None
         assert merge.merged_on_field == 'merged_on'
         assert merge.inserted_on_field == 'inserted_on'
@@ -335,7 +335,7 @@ def test_sql_variant_writes_through_dbmerge_with_full_guard(concurrent):
     with patch.object(tracker, 'exec_merge', wraps=tracker.exec_merge) as execute:
         assert change_loop.run_if_pending()
         assert 'scope' not in execute.call_args.kwargs
-        assert execute.call_args.args[0].source_table_name.endswith('_view')
+        assert execute.call_args.args[0].source_query is not None
         assert execute.call_args.kwargs['source_condition'] is not None
         # Changes has only the lease guard, not full's timestamp restriction.
         merge = execute.call_args.args[0]

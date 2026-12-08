@@ -230,12 +230,12 @@ def test_journal_completion_retries_only_known_deadlocks(dialect, message, retri
     tracker._finish_transaction = Mock(side_effect=[failure, stamp])
     with patch('dbmerge.tracking.time.sleep') as sleep:
         if retries:
-            assert tracker._finish('id', 'orders', True, None) == stamp
+            assert tracker._finish('id', 'orders', True) == stamp
             assert tracker._finish_transaction.call_count == 2
             sleep.assert_called_once_with(0.05)
         else:
             with pytest.raises(OperationalError):
-                tracker._finish('id', 'orders', True, None)
+                tracker._finish('id', 'orders', True)
             tracker._finish_transaction.assert_called_once()
             sleep.assert_not_called()
 
@@ -251,7 +251,7 @@ def test_journal_completion_deadlock_retries_are_bounded():
         'UPDATE journal', {}, Exception('Transaction was deadlocked')))
     with patch('dbmerge.tracking.time.sleep') as sleep:
         with pytest.raises(OperationalError):
-            tracker._finish('id', 'orders', True, None)
+            tracker._finish('id', 'orders', True)
     assert tracker._finish_transaction.call_count == 5
     assert sleep.call_count == 4
 
@@ -509,11 +509,20 @@ def test_safe_boundary_ignores_abandoned_merge(engine, tracker):
 
 
 def test_watermark_and_reset(engine, tracker):
+    from sqlalchemy import inspect
+    from dbmerge.mart import _ensure_marts_table
+
+    assert 'watermark' not in {col['name'] for col in inspect(engine).get_columns(
+        tracker.table.name, schema=tracker.schema)}
     with _dbmerge(engine, table_name="mart", data=_rows(), key=["id"]) as merge:
         tracker.exec_merge(merge)
         tracker.mark_watermark("mart", datetime(2026, 1, 1, 12, 0, 0), schema=_schema(engine))
 
     assert tracker.watermark("mart") is not None
+    marts = _ensure_marts_table(engine, tracker.schema)
+    with engine.connect() as conn:
+        assert conn.scalar(select(marts.c.watermark).where(marts.c.table_name == 'mart',
+            marts.c.schema == (_schema(engine) or ' '))).year == 2026
     tracker.reset("mart")
     assert tracker.watermark("mart") is None
 
@@ -978,8 +987,8 @@ def test_change_publication_rolls_back_with_failed_finish(engine, tracker):
 def test_out_of_order_completion_preserves_change(tracker):
     first, started = tracker._begin("write", "", "changes")
     second, _ = tracker._begin("write", "", "changes")
-    tracker._finish(second, "write", True, None)
-    tracker._finish(first, "write", False, None)
+    tracker._finish(second, "write", True)
+    tracker._finish(first, "write", False)
     assert not tracker.last_merge("write").changed
     assert tracker.is_changed_since("write", started - timedelta(seconds=10), scope="changes")
 
@@ -1016,7 +1025,7 @@ def test_reset_clears_marks_but_active_operation_can_publish(tracker):
     tracker.reset("write", schema="first")
     assert not tracker.is_changed_since("write", before, schema="first")
     assert tracker.is_changed_since("write", before, schema="second")
-    tracker._finish(active, "write", True, None, "first")
+    tracker._finish(active, "write", True, "first")
     assert tracker.is_changed_since("write", before, schema="first")
 
 
@@ -1205,27 +1214,71 @@ def test_watermark_survives_later_writes_and_recovery_compacts(engine, tracker):
 
 
 def test_change_rows_never_act_as_operations(engine, tracker):
-    tracker._ensure_change_row("state_only", "", "changes")
+    # Mart state is shared by journals in the same service schema, including
+    # when separate test drivers connect to the same database.
+    name = f"state_only_{uuid.uuid4().hex[:8]}"
+    tracker._ensure_change_row(name, "", "changes")
     t = tracker.table
     with engine.begin() as conn:
         conn.execute(update(t).where(t.c.row_kind == "change").values(
             started_at=datetime(2000, 1, 1), heartbeat_at=func.now()))
-    assert tracker.safe_boundary("state_only").year > 2000
+    assert tracker.safe_boundary(name).year > 2000
     with engine.begin() as conn:
         conn.execute(update(t).where(t.c.row_kind == "change").values(
             heartbeat_at=datetime(2000, 1, 1)))
     assert tracker.recover_abandoned() == 0
-    assert not tracker.is_changed_since("state_only", datetime(2000, 1, 1))
+    assert not tracker.is_changed_since(name, datetime(2000, 1, 1))
     # Even a state row with operation-like fields cannot leak into operation readers or pruning.
     with engine.begin() as conn:
         conn.execute(update(t).where(t.c.row_kind == "change").values(
-            finished_at=func.now(), watermark=datetime(2099, 1, 1)))
-    assert tracker.last_merge("state_only") is None
-    assert tracker.watermark("state_only") is None
-    assert tracker.reset("state_only") == 0
-    tracker.mark_watermark("state_only", datetime(2026, 1, 1))
-    tracker.exec(lambda: True, destination="state_only", scope="changes")
-    assert tracker.is_changed_since("state_only", datetime(2000, 1, 1), scope="changes")
+            finished_at=func.now()))
+    assert tracker.last_merge(name) is None
+    assert tracker.watermark(name) is None
+    assert tracker.reset(name) == 0
+    tracker.mark_watermark(name, datetime(2026, 1, 1))
+    tracker.exec(lambda: True, destination=name, scope="changes")
+    assert tracker.is_changed_since(name, datetime(2000, 1, 1), scope="changes")
+
+
+def test_legacy_watermarks_move_without_resetting_rebuild_state(engine, tracker):
+    from sqlalchemy import Column, DateTime, MetaData, insert
+    from dbmerge.mart import _ensure_marts_table, _ensure_state_row
+    from dbmerge.tracking import _tracking_table
+
+    name = f"legacy_{uuid.uuid4().hex[:8]}"
+    legacy = _tracking_table(MetaData(), name, tracker.schema)
+    legacy.append_column(Column('watermark', DateTime(timezone=True)))
+    legacy.create(engine)
+    marts = _ensure_marts_table(engine, tracker.schema)
+    mart_name = name + '_mart'
+    _ensure_state_row(engine, marts, None, mart_name)
+    where = (marts.c.table_name == mart_name) & (marts.c.schema == ' ')
+    stamp = datetime(2026, 1, 1)
+    try:
+        with engine.begin() as conn:
+            conn.execute(update(marts).where(where).values(rebuild_request='existing-token',
+                full_rebuild_is_required=True, watermark=datetime(2025, 1, 1)))
+            for kind, business_schema, year in (('watermark', None, 2026), ('operation', '', 2027),
+                                                 ('change', None, 2099), ('watermark', 'business', 2024)):
+                conn.execute(insert(legacy).values(id=uuid.uuid4().hex, row_kind=kind,
+                    table_name=mart_name, schema=business_schema, started_at=stamp, heartbeat_at=stamp,
+                    finished_at=stamp, watermark=datetime(year, 1, 1)))
+        with MergeTracker(engine, table_name=name, schema=tracker.schema) as migrated:
+            assert migrated.watermark(mart_name, schema='').year == 2027
+            assert migrated.watermark(mart_name, schema='business').year == 2024
+            migrated.mark_watermark(mart_name, stamp)
+            assert migrated.watermark(mart_name).year == 2027
+            with engine.connect() as conn:
+                row = conn.execute(select(marts).where(where)).one()
+                assert row.rebuild_request == 'existing-token' and row.full_rebuild_is_required
+                assert conn.scalar(select(func.count()).select_from(legacy).where(
+                    legacy.c.row_kind.in_(['operation', 'watermark']), legacy.c.watermark.is_not(None))) == 0
+            migrated.reset(mart_name, schema='')
+        with MergeTracker(engine, table_name=name, schema=tracker.schema) as restarted:
+            assert restarted.watermark(mart_name, schema='') is None
+            assert restarted.watermark(mart_name, schema='business').year == 2024
+    finally:
+        legacy.drop(engine)
 
 
 def test_legacy_tracking_columns_are_extended_without_another_table(engine):

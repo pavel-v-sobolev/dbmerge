@@ -595,74 +595,18 @@ A failure before the data commit rolls back the transactional data changes, not 
 
 ### Optional merge tracking and leases
 
-Choose one execution style: normally bind `tracker=` to the merge and call
-`merge.exec()`. Use `tracker.exec_merge(merge)` when adapting an existing unbound
-merge. These are alternatives, not two steps to perform on the same merge.
+Pass `tracker=` to journal `merge.exec()`; read its record from
+`merge.tracking_record`. The return value is still a `mergeResult`, even for a
+successful no-op. Alternatively use `tracker.exec_merge(merge)`, which returns
+`(record, result)`. Configure the lease on the merge or the adapter, not both.
 
-```python
-from dbmerge import DBMerge, MergeTracker, LeaseOptions
-
-with MergeTracker(engine) as tracker:
-    with DBMerge(engine, table_name="orders", data=rows, key=["id"],
-                 tracker=tracker,
-                 lease_options=LeaseOptions(wait_lease=True, wait_timeout=300, wait_interval=2)) as merge:
-        result = merge.exec()
-        record = merge.tracking_record
-```
-
-`tracker=` journals execution. Without it, `merge.exec()` remains untracked.
-`lease_options=None` (the default) does not acquire a lease. Supplying `LeaseOptions()`
-enables a destination lease without waiting; configure its fields to wait.
-A lease requires a tracker. The tracker remains caller-owned and may use a
-separate transactional engine (for example PostgreSQL for a ClickHouse merge).
-
-| Configuration | Merge / tracker operation | Mart |
-|---|---|---|
-| Arguments omitted | No lease | Own coordinated pass lease |
-| `lease_options=LeaseOptions(...)` | Acquire and release an execution lease | Acquire and release a pass lease |
-| `lease_handle=handle` | Borrow this acquisition | Borrow this acquisition for the pass |
-| `lease_options=None`, no handle | No lease | No coordination |
-
-Never supply both non-None options and a handle. In a mart callback, the normal
-write configuration is `tracker=ctx.tracker, lease_handle=ctx.lease_handle`;
-do not create another lease for that write. If coordination was disabled on the
-mart, `ctx.lease_handle` is None and the same callback remains valid.
-
-`exec()` returns the usual `mergeResult`, including a successful no-op. If the lease
-cannot be acquired or waiting times out, it raises `LeaseBusy` without running the
-write; `tracking_record` stays `None` and the open merge can be retried. Acquisition happens at
-execution, not during constructor DDL/staging preparation. Heartbeat renews the
-lease; completion or failure releases it. Data and journal commits are separate.
-The explicit `tracker.exec_merge(merge, ...)` API remains supported and avoids
-double tracking for bound merges. Lease configuration is supplied either on the
-merge or on the adapter, not both. Omitted adapter arguments use the merge's settings.
-
-Borrowing performs no reacquisition, waiting, release or replacement.
-`LeaseOptions(scope="full")` and `LeaseOptions(scope="changes")` acquire different
-destination leases. Lease scope does not label the journal: journal `scope` is separate.
-Different lease scopes do **not** exclude each other. Leave scope unset unless
-independent writers are intentional and their data-level conflict handling is defined.
-A handle binds the storage, key and acquisition token; release/reacquisition makes
-old handles invalid, even with the same owner. Incompatible storage is rejected.
-Obtain a handle from `ctx.lease_handle`, or from `lease.handle(name)` after a
-successful low-level `Lease.acquire(name)`. Do not construct handles manually.
-The acquisition owner remains responsible for heartbeat and release. A borrowed
-handle does not need to match the merge's destination: it can protect a whole
-multi-write pass. The caller must ensure competing passes use the same lease key;
-unrelated handles do not coordinate merely because their writes share a destination.
-`LeaseLost` indicates stale/lost ownership. A busy write raises `LeaseBusy` both
-standalone and inside a mart callback; MartLoop catches it and returns False without
-advancing the unprocessed block/watermark.
-
-Mart passes retain their lease until progress is saved. There is no implicit lease
-inheritance through tracker.
-Mart pass scopes (`rebuild`/`changes`) are internal; setting `LeaseOptions.scope`
-on a mart is rejected. Scope is configurable for standalone merge/tracker operations.
-Ownership predicates are ANDed with custom update/insert/delete conditions when
-the tracker and destination use the same engine or URL. Ownership is also checked
-before each write phase and after execution. For different databases only these
-external checks are possible: they cannot atomically fence a destination statement.
-Neither leases nor these predicates make several commits a single transaction.
+A busy execution lease raises `LeaseBusy` before data writes. An open merge can
+be retried. A stale borrowed handle raises `LeaseLost`. See the
+[tracking guide](TRACKING_AND_MARTS.md#tracking) and
+[lease options and limits](TRACKING_AND_MARTS.md#leases) for examples and defaults.
+For `MartHandler.run_once()` and the `rebuild(ctx)` contract, see
+[Marts](TRACKING_AND_MARTS.md#marts) and
+[full and selective rebuilds](TRACKING_AND_MARTS.md#rebuild-all-data-or-selected-periods).
 
 ### Protecting newer target rows
 

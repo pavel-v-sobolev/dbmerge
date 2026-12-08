@@ -9,7 +9,7 @@ machinery and leaves only the calculation to a ``process_changes`` callable:
   its sources;
 * it runs ``process_changes`` when sources changed since the watermark, or since EPOCH
   if there is no saved watermark;
-* it rebuilds only on an explicit request or when resuming an interrupted rebuild.
+* it rebuilds only on an explicit request.
 
 The decision is made from durable last-change timestamps, not from an ephemeral signal.
 A later no-op does not erase an earlier change. ``process_changes`` must be
@@ -34,7 +34,7 @@ from datetime import date, datetime, timezone
 from typing import Any, Callable, Iterable, Iterator
 
 from sqlalchemy import (Boolean, Column, DateTime, MetaData, String, Table, Text, and_, func, inspect,
-                        case, false, insert, or_, schema, select, text, update)
+                        case, cast, false, insert, literal, or_, schema, select, text, update)
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
@@ -47,7 +47,7 @@ from ._validation import validate_interval
 # The first run reads from the beginning of time rather than from a missing watermark.
 EPOCH = datetime(1900, 1, 1, tzinfo=timezone.utc)
 
-# Per-mart state: a rebuild request flag and the cursor of an in-progress block rebuild.
+# Per-mart state: a pending rebuild request and the consumer watermark.
 MARTS_TABLE = "dbmerge_marts"
 RebuildPeriod = tuple[date, date] | tuple[datetime, datetime]
 
@@ -84,12 +84,10 @@ def _marts_table(metadata: MetaData, schema_name: str | None) -> Table:
         MARTS_TABLE, metadata,
         Column("table_name", String(255), primary_key=True),
         Column("schema", String(255), primary_key=True),
+        Column("watermark", DateTime(timezone=True), nullable=True),
         Column("full_rebuild_is_required", Boolean, nullable=False, server_default=false()),
-        Column("rebuild_cursor", String(255), nullable=True),
         Column("rebuild_request", String(36), nullable=True),
-        Column("rebuild_boundary", DateTime(timezone=True), nullable=True),
         Column("requested_rebuild_periods", Text, nullable=True),
-        Column("active_rebuild_periods", Text, nullable=True),
         schema=schema_name,
     )
 
@@ -100,7 +98,7 @@ def _ensure_marts_table(engine: Engine, schema_name: str | None) -> Table:
     if inspector.has_table(table.name, table.schema):
         columns = {column["name"] for column in inspector.get_columns(table.name, schema=table.schema)}
         compiler = engine.dialect.ddl_compiler(engine.dialect, None)
-        for name in ("rebuild_request", "rebuild_boundary", "requested_rebuild_periods", "active_rebuild_periods"):
+        for name in ("rebuild_request", "requested_rebuild_periods", "watermark"):
             if name in columns:
                 continue
             try:
@@ -111,6 +109,8 @@ def _ensure_marts_table(engine: Engine, schema_name: str | None) -> Table:
                 if name not in {column["name"] for column in inspect(engine).get_columns(
                         table.name, schema=table.schema)}:
                     raise
+        if "rebuild_cursor" in columns:
+            _requeue_legacy_rebuilds(engine, table, columns)
         return table
     if schema_name is not None and engine.dialect.name != "sqlite":
         with engine.connect() as conn:
@@ -129,6 +129,25 @@ def _ensure_marts_table(engine: Engine, schema_name: str | None) -> Table:
             raise
         return _ensure_marts_table(engine, schema_name)
     return table
+
+
+def _requeue_legacy_rebuilds(engine, table, columns):
+    """Keep the outstanding request, but restart old unfinished rebuilds from scratch."""
+    legacy = _marts_table(MetaData(), table.schema)
+    legacy.append_column(Column("rebuild_cursor", String(255)))
+    values = {"full_rebuild_is_required": True, "rebuild_cursor": None}
+    if "active_rebuild_periods" in columns:
+        legacy.append_column(Column("active_rebuild_periods", Text))
+        values["requested_rebuild_periods"] = case(
+            (legacy.c.full_rebuild_is_required == false(), legacy.c.active_rebuild_periods),
+            else_=legacy.c.requested_rebuild_periods)
+        values["active_rebuild_periods"] = None
+
+    def requeue():
+        with engine.begin() as conn:
+            conn.execute(update(legacy).where(legacy.c.rebuild_cursor.is_not(None)).values(**values))
+
+    _retry_mssql_lease_deadlock(engine, requeue)
 
 
 def _split_name(name) -> tuple[str | None, str]:
@@ -173,8 +192,7 @@ def _marts_row_where(table, schema: str | None, table_name: str):
 class MartContext:
     """Pass state and a proposed progress boundary, not a source snapshot.
 
-    The handler reads and commits its own data. On resume, ``rebuild_from`` is
-    the last saved block label (an empty string means no block was saved yet).
+    The handler reads and commits its own data.
     """
 
     engine: Engine
@@ -183,8 +201,7 @@ class MartContext:
     sources: frozenset[tuple[str | None, str]]    # (schema, table) of each source
     watermark: datetime        # where to read changes from (EPOCH on the first run)
     next_watermark: datetime   # the watermark to record on success (the sources' safe upper boundary)
-    full_rebuild: bool         # requested or resumed rebuild
-    rebuild_from: str | None = None  # last completed rebuild block, None when not resuming
+    full_rebuild: bool         # requested rebuild
     lease_handle: LeaseHandle | None = None
     logger: Any = logger       # the dbmerge logger, for the handler's own messages
     rebuild_periods: tuple[RebuildPeriod, ...] | None = None  # external half-open blocks, in caller order
@@ -393,14 +410,9 @@ class MartLoop:
         self.tracker.recover_abandoned()
 
         state = self._read_rebuild_state()
-        cursor = self._normalize_cursor(state.rebuild_cursor)
-        rebuild_requested = state.full_rebuild_is_required
-        self._observed_request = state.rebuild_request
-        full_rebuild = rebuild_requested or cursor is not None
-        periods = state.active_rebuild_periods if cursor is not None else (
-            state.requested_rebuild_periods if rebuild_requested else None)
+        full_rebuild = state.full_rebuild_is_required
 
-        stored_watermark = self.tracker.watermark(self._mart_name, schema=self._mart_schema or "")
+        stored_watermark = state.watermark
         next_watermark = self._safe_boundary()
         watermark = stored_watermark if stored_watermark is not None else (
             EPOCH if full_rebuild else _initial_watermark(next_watermark))
@@ -416,8 +428,7 @@ class MartLoop:
             return False
         # Another worker may have completed a pass between our state read and
         # acquisition. Do not run a stale rebuild or consume an outdated request.
-        if (self.tracker.watermark(self._mart_name, schema=self._mart_schema or "") != stored_watermark
-                or self._read_rebuild_state() != state):
+        if self._read_rebuild_state() != state:
             return False
 
         context = MartContext(
@@ -425,8 +436,7 @@ class MartLoop:
             destination=self.destination, sources=self.sources,
             watermark=watermark, next_watermark=next_watermark, full_rebuild=full_rebuild,
             lease_handle=self._current_handle(),
-            rebuild_from=cursor,
-            rebuild_periods=_decode_rebuild_periods(periods),
+            rebuild_periods=_decode_rebuild_periods(state.requested_rebuild_periods) if full_rebuild else None,
         )
 
         if self.setup is not None and not self._setup_done:
@@ -446,7 +456,7 @@ class MartLoop:
 
         _ensure_logger_handler()
         if full_rebuild:
-            self._run_rebuild(context, stored_watermark)
+            self._run_rebuild(context, state.rebuild_request)
         else:
             self._process_changes(context)
             self._commit_watermark(context.next_watermark)
@@ -466,57 +476,17 @@ class MartLoop:
         table = self._get_marts_table()
         _ensure_state_row(self.tracker.engine, table, self._mart_schema, self._mart_name)
 
-    def _rebuild_cursor(self):
-        table = self._get_marts_table()
-        with self.tracker.engine.connect() as conn:
-            cursor = conn.scalar(select(table.c.rebuild_cursor)
-                                 .where(_marts_row_where(table, self._mart_schema, self._mart_name)))
-        return self._normalize_cursor(cursor)
-
-    def _normalize_cursor(self, cursor):
-        return "" if cursor == " " and self.tracker.engine.dialect.name == "oracle" else cursor
-
     def _read_rebuild_state(self):
         table = self._get_marts_table()
         with self.tracker.engine.connect() as conn:
-            return conn.execute(select(table.c.rebuild_cursor, table.c.full_rebuild_is_required,
+            return conn.execute(select(table.c.full_rebuild_is_required,
                                        table.c.rebuild_request, table.c.requested_rebuild_periods,
-                                       table.c.active_rebuild_periods)
+                                       table.c.watermark)
                                 .where(_marts_row_where(table, self._mart_schema, self._mart_name))).one()
 
-    def _write_rebuild_cursor(self, cursor) -> None:
-        self._ensure_marts_row()
-        _retry_mssql_lease_deadlock(self.tracker.engine, lambda: self._write_rebuild_cursor_once(cursor))
-
-    def _write_rebuild_cursor_once(self, cursor) -> None:
-        table = self._marts_table
-        values = {'rebuild_cursor': cursor}
-        if cursor is None:
-            values['active_rebuild_periods'] = None
-        with self.tracker.engine.begin() as conn:
-            self._guard_progress(conn)
-            conn.execute(update(table)
-                         .where(_marts_row_where(table, self._mart_schema, self._mart_name))
-                         .values(**values))
-
-    def _rebuild_requested(self) -> bool:
-        table = self._get_marts_table()
-        with self.tracker.engine.connect() as conn:
-            return bool(conn.scalar(select(table.c.full_rebuild_is_required)
-                                    .where(_marts_row_where(table, self._mart_schema, self._mart_name))))
-
-    def _clear_rebuild_request(self) -> None:
-        self._ensure_marts_row()
-        table = self._marts_table
-        with self.tracker.engine.begin() as conn:
-            conn.execute(update(table)
-                         .where(_marts_row_where(table, self._mart_schema, self._mart_name))
-                         .where(table.c.rebuild_request == getattr(self, "_observed_request", None))
-                         .values(full_rebuild_is_required=False))
-
-    def _run_rebuild(self, context: MartContext, watermark: datetime | None) -> None:
+    def _run_rebuild(self, context: MartContext, request_token: str | None) -> None:
         with self._operation_scope('rebuild'):
-            self._rebuild_blocks(context, watermark)
+            self._rebuild_blocks(context, request_token)
 
     @contextmanager
     def _operation_scope(self, scope):
@@ -531,25 +501,9 @@ class MartLoop:
             logger.info("Mart %s: Change block started", self.name)
             self.process_changes(context)
 
-    def _rebuild_blocks(self, context: MartContext, watermark: datetime | None) -> None:
-        """Drive a resumable, block-by-block rebuild; apply increments between blocks."""
-        cursor = context.rebuild_from
+    def _rebuild_blocks(self, context: MartContext, request_token: str | None) -> None:
+        """Run the entire request; leave it pending on failure or interruption."""
         targeted = context.rebuild_periods is not None
-        if cursor is None:  # An empty cursor is already an active rebuild, not a new request.
-            cursor = ""
-            self._ensure_marts_row()
-            table = self._get_marts_table()
-            with self.tracker.engine.begin() as conn:
-                self._guard_progress(conn)
-                conn.execute(update(table).where(_marts_row_where(
-                    table, self._mart_schema, self._mart_name))
-                    .values(rebuild_boundary=context.next_watermark,
-                            active_rebuild_periods=_encode_rebuild_periods(context.rebuild_periods) if targeted else None,
-                            rebuild_cursor=" " if self.tracker.engine.dialect.name == "oracle" else "",
-                            full_rebuild_is_required=case(
-                                (table.c.rebuild_request == self._observed_request, False),
-                                else_=table.c.full_rebuild_is_required)))
-
         started = time.monotonic()
         if self.rebuild is None:
             if targeted:
@@ -562,25 +516,35 @@ class MartLoop:
             blocks = ()
         try:
             for label in blocks:
-                self._write_rebuild_cursor(str(label))
                 logger.info("Mart %s: rebuild block %s done", self.name, label)
                 if self._stop_requested():
-                    logger.info("Mart %s: rebuild paused at block %s, will resume on start",
-                                self.name, label)
+                    logger.info("Mart %s: rebuild stopped; request remains pending", self.name)
                     return
                 if not targeted:
-                    self._run_increment()
+                    self._run_increment(context.next_watermark)
         finally:
             close = getattr(blocks, "close", None)
             if close is not None:
                 close()
 
-        if not targeted:
-            self._commit_watermark(self._rebuild_boundary() or context.next_watermark)
-        self._write_rebuild_cursor(None)
+        self._finish_rebuild(request_token, None if targeted else context.next_watermark)
         logger.info("Mart %s: rebuild finished in %.1fs", self.name, time.monotonic() - started)
 
-    def _run_increment(self) -> None:
+    def _finish_rebuild(self, request_token, watermark):
+        table = self._get_marts_table()
+
+        def finish():
+            with self.tracker.engine.begin() as conn:
+                self._guard_progress(conn)
+                if watermark is not None:
+                    _advance_watermark(conn, table, self._mart_schema, self._mart_name, watermark)
+                conn.execute(update(table).where(_marts_row_where(table, self._mart_schema, self._mart_name),
+                                                 table.c.rebuild_request == request_token)
+                             .values(full_rebuild_is_required=False, requested_rebuild_periods=None))
+
+        _retry_mssql_lease_deadlock(self.tracker.engine, finish)
+
+    def _run_increment(self, boundary) -> None:
         """Apply changes that arrived since the mart's watermark (between rebuild blocks)."""
         rebuild_name = self.name
         changes_name = self._lease_prefix + ":changes"
@@ -588,20 +552,19 @@ class MartLoop:
             return
         self.name = changes_name
         try:
-            self._apply_increment()
+            self._apply_increment(boundary)
         finally:
             if self._owns_lease:
                 self._lease.release(changes_name)
             self.name = rebuild_name
 
-    def _apply_increment(self) -> None:
-        watermark = self.tracker.watermark(self._mart_name, schema=self._mart_schema or "")
-        boundary = self._rebuild_boundary()
-        if boundary is not None:
-            watermark = max(watermark, boundary) if watermark is not None else boundary
+    def _apply_increment(self, boundary) -> None:
+        table = self._get_marts_table()
+        with self.tracker.engine.connect() as conn:
+            watermark = conn.scalar(select(table.c.watermark).where(
+                _marts_row_where(table, self._mart_schema, self._mart_name)))
+        watermark = max(watermark, boundary) if watermark is not None else boundary
         next_watermark = self._safe_boundary()
-        if watermark is None:
-            watermark = _initial_watermark(next_watermark)
         if next_watermark <= watermark:
             return
         if not self._sources_changed(watermark):
@@ -615,21 +578,15 @@ class MartLoop:
         self._process_changes(context)
         self._commit_watermark(context.next_watermark)
 
-    def _request_token(self):
-        table = self._get_marts_table()
-        with self.tracker.engine.connect() as conn:
-            return conn.scalar(select(table.c.rebuild_request).where(
-                _marts_row_where(table, self._mart_schema, self._mart_name)))
-
-    def _rebuild_boundary(self):
-        table = self._get_marts_table()
-        with self.tracker.engine.connect() as conn:
-            return conn.scalar(select(table.c.rebuild_boundary).where(
-                _marts_row_where(table, self._mart_schema, self._mart_name)))
-
     def _commit_watermark(self, value):
-        self.tracker.mark_watermark(self._mart_name, value, schema=self._mart_schema,
-                                   lease_handle=self._current_handle())
+        table = self._get_marts_table()
+
+        def commit():
+            with self.tracker.engine.begin() as conn:
+                self._guard_progress(conn)
+                _advance_watermark(conn, table, self._mart_schema, self._mart_name, value)
+
+        _retry_mssql_lease_deadlock(self.tracker.engine, commit)
 
     def _current_handle(self):
         if self.lease_handle is not None:
@@ -728,14 +685,34 @@ class MartHandler:
         """A full rebuild, block by block: commit a block, then yield its label.
 
         The default is a single block: it runs process_changes() and yields "all". Subclasses that rebuild
-        in chunks yield one label per committed block; MartLoop saves the label so an interrupted
-        rebuild resumes from the next block. Log the start of each custom block before writing it.
+        in chunks yield one label per committed block for logging and stop checks.
+        An interrupted rebuild starts over on the next pass.
         """
         if ctx.rebuild_periods is not None:
             raise IncorrectParameter("rebuild_periods requires an overridden rebuild(ctx) that handles periods")
         ctx.logger.info("Mart %s: Rebuild block started (all)", _mart_lease_label(ctx.destination))
         self.process_changes(ctx)
         yield "all"
+
+    def rebuild_blocks(self, ctx: MartContext) -> Iterable[RebuildPeriod]:
+        """Supply the default (begin, end_exclusive) periods in execution order.
+
+        Override this when using iter_rebuild_blocks() for a full rebuild.
+        """
+        raise NotImplementedError(f"{type(self).__name__}.rebuild_blocks(ctx) is not implemented")
+
+    def iter_rebuild_blocks(self, ctx: MartContext) -> Iterator[tuple[str, date, date]]:
+        """Yield and log (label, begin, end_exclusive) blocks for rebuild().
+
+        Explicit periods take precedence and keep caller order. Otherwise
+        rebuild_blocks(ctx) supplies periods in execution order. Commit each
+        block before yielding its generated label from rebuild().
+        """
+        periods = self.rebuild_blocks(ctx) if ctx.rebuild_periods is None else ctx.rebuild_periods
+        for begin, end in periods:
+            label = f'{begin.isoformat()}..{end.isoformat()}'
+            ctx.logger.info("Mart %s: Rebuild block started (%s)", _mart_lease_label(ctx.destination), label)
+            yield label, begin, end
 
     def changed_since(self, ctx: MartContext, *columns) -> Any:
         """An OR of ``column > ctx.watermark`` — rows of the mart changed since the watermark."""
@@ -773,7 +750,7 @@ class MartHandler:
                  rebuild_periods: Iterable[RebuildPeriod] | None = None) -> bool:
         """Run one pending pass, optionally requesting a full rebuild first.
 
-        A rebuild runs all remaining blocks, resuming a saved cursor if present.
+        A rebuild runs all blocks from the beginning.
         Passing half-open rebuild_periods implies rebuild and exposes the periods
         as ctx.rebuild_periods. A scoped rebuild does not publish a global watermark.
         False means no work ran (for example, another worker holds the lease).
@@ -868,3 +845,13 @@ def _ensure_state_row(engine, table, destination_schema, table_name):
             conn.rollback()
             if conn.scalar(select(table.c.table_name).where(condition)) is None:
                 raise
+
+
+def _advance_watermark(conn, table, destination_schema, table_name, value):
+    watermark = table.c.watermark
+    stamp = literal(value, type_=watermark.type)
+    if conn.dialect.name == "cockroachdb":
+        stamp = cast(stamp, watermark.type)
+    conn.execute(update(table).where(_marts_row_where(table, destination_schema, table_name),
+                                     or_(watermark.is_(None), watermark < stamp))
+                 .values(watermark=stamp))

@@ -25,47 +25,53 @@ from dbmerge import MartHandler, MergeTracker, DBMerge
 class ProductDailySalesClickHouse(MartHandler):
     destination = (None, 'product_daily_sales')
     sources = [('target', 'orders')]
+    source_database = 'source_pg'  # ClickHouse mapping, not the tracked PostgreSQL schema.
 
     def setup(self, ctx):
-        for statement in (
-            """CREATE TABLE IF NOT EXISTS product_daily_sales (
+        self.execute(ctx, """
+            CREATE TABLE IF NOT EXISTS product_daily_sales (
                 "Date" Date, "Product" UInt64, "Amount" Nullable(Decimal(18, 2)),
                 is_deleted UInt8, order_ids Array(Int64), version UInt64,
                 merged_on DateTime64(6, 'UTC'), inserted_on DateTime64(6, 'UTC')
-            ) ENGINE = ReplacingMergeTree(version) ORDER BY ("Date", "Product")""",
-            """CREATE OR REPLACE VIEW product_daily_sales_rows_view AS
-                SELECT toInt64(assumeNotNull("Order")) AS "Order",
-                       toDate(assumeNotNull("Date")) AS "Date",
-                       toUInt64(assumeNotNull("Product")) AS "Product",
-                       assumeNotNull("Amount") AS "Amount",
-                       assumeNotNull(is_deleted) AS is_deleted,
-                       assumeNotNull(merged_on) AS merged_on
-                FROM source_pg.orders""",
-            """CREATE OR REPLACE VIEW product_daily_sales_view AS
-                SELECT "Date", "Product", sum("Amount") AS "Amount",
-                       toUInt8(0) AS is_deleted,
-                       arraySort(groupArray("Order")) AS order_ids,
-                       toUInt64(toUnixTimestamp64Micro(now64(6))) AS version
-                FROM product_daily_sales_rows_view
-                WHERE NOT is_deleted GROUP BY "Date", "Product"
-            """,
-        ):
-            self.execute(ctx, statement)
+            ) ENGINE = ReplacingMergeTree(version) ORDER BY ("Date", "Product")
+        """)
+
+    def orders_query(self, ctx):
+        database = ctx.engine.dialect.identifier_preparer.quote_identifier(self.source_database)
+        return f"""
+            SELECT toInt64(assumeNotNull("Order")) AS "Order",
+                   toDate(assumeNotNull("Date")) AS "Date",
+                   toUInt64(assumeNotNull("Product")) AS "Product",
+                   assumeNotNull("Amount") AS "Amount",
+                   assumeNotNull(is_deleted) AS is_deleted,
+                   assumeNotNull(merged_on) AS merged_on
+            FROM {database}.orders
+        """
+
+    def sales_query(self, ctx):
+        return f"""
+            SELECT "Date", "Product", sum("Amount") AS "Amount",
+                   toUInt8(0) AS is_deleted,
+                   arraySort(groupArray("Order")) AS order_ids,
+                   toUInt64(toUnixTimestamp64Micro(now64(6))) AS version
+            FROM ({self.orders_query(ctx)}) AS orders
+            WHERE NOT is_deleted GROUP BY "Date", "Product"
+        """
 
     def groups_to_handle_sql(self, ctx):
-        return """
-            WITH changed_orders AS (
-                SELECT "Order" FROM product_daily_sales_rows_view
+        return f"""
+            WITH orders AS ({self.orders_query(ctx)}), changed_orders AS (
+                SELECT "Order" FROM orders
                 WHERE merged_on > :watermark
                 UNION DISTINCT
                 SELECT old_id FROM (
                     SELECT arrayJoin(order_ids) AS old_id FROM product_daily_sales FINAL
-                ) WHERE old_id NOT IN (SELECT "Order" FROM product_daily_sales_rows_view)
+                ) WHERE old_id NOT IN (SELECT "Order" FROM orders)
             )
             SELECT "Date", "Product" FROM product_daily_sales FINAL
             WHERE hasAny(order_ids, (SELECT groupUniqArray("Order") FROM changed_orders))
             UNION DISTINCT
-            SELECT "Date", "Product" FROM product_daily_sales_rows_view
+            SELECT "Date", "Product" FROM orders
             WHERE "Order" IN (SELECT "Order" FROM changed_orders)
         """
 
@@ -77,7 +83,7 @@ class ProductDailySalesClickHouse(MartHandler):
             return
         with DBMerge(ctx.engine, tracker=ctx.tracker, lease_handle=ctx.lease_handle,
                      table_name='product_daily_sales',
-                     source_table_name='product_daily_sales_view',
+                     source_query=self.sales_query(ctx),
                      key=['Date', 'Product'], delete_mode='mark', delete_mark_field='is_deleted',
                      delete_mark_values={'Amount': None, 'version': time_ns() // 1000},
                      merged_on_field='merged_on', inserted_on_field='inserted_on') as merge:
@@ -87,9 +93,9 @@ class ProductDailySalesClickHouse(MartHandler):
             merge.exec(source_condition=key.in_(groups), delete_condition=target_key.in_(groups))
 
     def rebuild_blocks(self, ctx):
-        periods = self.query(ctx, """
+        periods = self.query(ctx, f"""
             SELECT DISTINCT toStartOfMonth("Date") AS period FROM (
-                SELECT "Date" FROM product_daily_sales_rows_view
+                SELECT "Date" FROM ({self.orders_query(ctx)}) AS orders
                 UNION DISTINCT
                 SELECT "Date" FROM product_daily_sales FINAL
             ) ORDER BY period
@@ -97,20 +103,13 @@ class ProductDailySalesClickHouse(MartHandler):
         for (period,) in periods:
             ends = date(period.year + 1, 1, 1) if period.month == 12 else date(
                 period.year, period.month + 1, 1)
-            yield period.strftime('%Y-%m'), period, ends
+            yield period, ends
 
     def rebuild(self, ctx):
-        blocks = self.rebuild_blocks(ctx) if ctx.rebuild_periods is None else (
-            (f'period-{index:020d}', begin, end)
-            for index, (begin, end) in enumerate(ctx.rebuild_periods, 1))
-        for label, period, ends in blocks:
-            if ctx.rebuild_from and label <= ctx.rebuild_from:
-                continue
-            ctx.logger.info('Mart %s: Rebuild block started (%s)',
-                            '.'.join(part for part in ctx.destination if part is not None), label)
+        for label, period, ends in self.iter_rebuild_blocks(ctx):
             with DBMerge(ctx.engine, tracker=ctx.tracker, lease_handle=ctx.lease_handle,
                          table_name='product_daily_sales',
-                         source_table_name='product_daily_sales_view',
+                         source_query=self.sales_query(ctx),
                          key=['Date', 'Product'], delete_mode='mark', delete_mark_field='is_deleted',
                          delete_mark_values={'Amount': None, 'version': time_ns() // 1000},
                          merged_on_field='merged_on', inserted_on_field='inserted_on',

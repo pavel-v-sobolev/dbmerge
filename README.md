@@ -104,8 +104,7 @@ enable deletion for a partial snapshot without a `delete_condition`.
 | Reconcile one month, shop, or tenant from a complete snapshot | [Scoped snapshot](https://github.com/pavel-v-sobolev/dbmerge/blob/main/GUIDES.md#scoped-snapshot) |
 | Refresh a table from a SQL table, view, or query | [SQL sources](https://github.com/pavel-v-sobolev/dbmerge/blob/main/GUIDES.md#sql-sources) |
 | Load PostgreSQL data directly into ClickHouse | [PostgreSQL to ClickHouse](https://github.com/pavel-v-sobolev/dbmerge/blob/main/POSTGRESQL_TO_CLICKHOUSE.md) |
-| Refresh a derived table when its sources change (**beta**) | [Marts](https://github.com/pavel-v-sobolev/dbmerge/blob/main/TRACKING_AND_MARTS.md#marts) |
-| Track merges and coordinate concurrent writers (**beta**) | [Tracking and leases](https://github.com/pavel-v-sobolev/dbmerge/blob/main/TRACKING_AND_MARTS.md#tracking) |
+| Track writes, refresh derived tables, or coordinate workers (**beta**) | [Tracking, marts and leases](https://github.com/pavel-v-sobolev/dbmerge/blob/main/TRACKING_AND_MARTS.md) |
 
 ## Key Features
 
@@ -167,15 +166,6 @@ DBMerge modifies your target table in bulk, and three deliberate design trade-of
 
 Read [Data Loss Risks](https://github.com/pavel-v-sobolev/dbmerge/blob/main/DOCUMENTATION.md#data-loss-risks) for the full list and the pre-merge checklist.
 
-## Change Tracking & Marts (beta)
-
-Beyond a single merge, DBMerge ships two optional layers that turn merges into a coordinated pipeline:
-
-- **`MergeTracker`** (`dbmerge.tracking`) journals opted-in writes. Consumers can ask whether a table changed since a timestamp (`is_changed_since`), inspect its last finished operation (`last_merge`), or bound their progress while a tracked writer is active (`safe_boundary`).
-- **`MartLoop`** (`dbmerge.mart`) registers a derived table (a *mart*) and refreshes it when its declared sources have tracked changes, including on first run. Full rebuilds require an explicit request; interrupted rebuilds resume from the saved cursor.
-
-See [Tracking and Marts](https://github.com/pavel-v-sobolev/dbmerge/blob/main/TRACKING_AND_MARTS.md) for the full reference and [examples/product_daily_sales.py](https://github.com/pavel-v-sobolev/dbmerge/blob/main/examples/product_daily_sales.py) for a ready-to-run template.
-
 ## Documentation
 
 - [Full Module Documentation](https://github.com/pavel-v-sobolev/dbmerge/blob/main/DOCUMENTATION.md)
@@ -184,5 +174,4 @@ See [Tracking and Marts](https://github.com/pavel-v-sobolev/dbmerge/blob/main/TR
 - [Compatibility matrix](https://github.com/pavel-v-sobolev/dbmerge/blob/main/COMPATIBILITY.md)
 - [Oracle support](https://github.com/pavel-v-sobolev/dbmerge/blob/main/ORACLE.md)
 - [ClickHouse guide](https://github.com/pavel-v-sobolev/dbmerge/blob/main/CLICKHOUSE.md) ([RU](https://github.com/pavel-v-sobolev/dbmerge/blob/main/CLICKHOUSE_RU.md))
-- [Tracking and Marts](https://github.com/pavel-v-sobolev/dbmerge/blob/main/TRACKING_AND_MARTS.md)
 - [Development, tests and release checks](https://github.com/pavel-v-sobolev/dbmerge/blob/main/CONTRIBUTING.md)

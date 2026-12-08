@@ -98,18 +98,14 @@ def test_product_daily_sales_example(caplog):
         tracker = MergeTracker(pg, schema=state)
         handler = ProductDailySalesClickHouse(engine, tracker=tracker,
             destination=(destination, 'product_daily_sales'), sources=[(source, 'orders')])
-        original = handler.execute
-
-        def execute(ctx, sql, **params):
-            return original(ctx, sql.replace('source_pg.orders', f'{source}.orders'), **params)
+        handler.source_database = source
 
         with DBMerge(pg, tracker=tracker, schema=source, table_name='orders', key=['Order'],
                      data=[dict(row, is_deleted=False) for row in ROWS],
                      merged_on_field='merged_on') as merge:
             merge.exec()
         loop = handler.loop()
-        with patch.object(handler, 'execute', side_effect=execute):
-            assert loop.run_if_pending()
+        assert loop.run_if_pending()
         assert read() == [(date(2026, 11, 16), 10, 150), (date(2026, 11, 16), 20, 30),
                           (date(2026, 11, 17), 10, 70)]
         assert not loop.run_if_pending()
@@ -133,11 +129,10 @@ def test_product_daily_sales_example(caplog):
         request_rebuild(pg, handler.destination, schema=state)
         with caplog.at_level('INFO', logger='dbmerge'):
             assert loop.run_if_pending()
-        assert any('Rebuild block started (2026-11)' in message for message in caplog.messages)
+        assert any('Rebuild block started (2026-11-01..2026-12-01)' in message for message in caplog.messages)
         assert read() == [(date(2026, 11, 16), 20, 30), (date(2026, 11, 17), 10, 70)]
         before = tracker.watermark(handler.destination[1], schema=destination)
-        with patch.object(handler, 'execute', side_effect=execute), \
-                patch.object(handler, 'rebuild_blocks', side_effect=AssertionError('unexpected automatic slicing')):
+        with patch.object(handler, 'rebuild_blocks', side_effect=AssertionError('unexpected automatic slicing')):
             assert handler.run_once(rebuild_periods=[(date(2026, 11, 16), date(2026, 11, 17))])
         assert tracker.watermark(handler.destination[1], schema=destination) == before
         assert read() == [(date(2026, 11, 16), 20, 30), (date(2026, 11, 17), 10, 70)]

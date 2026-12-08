@@ -38,13 +38,16 @@ class ProductDailySales(MartHandler):
             CREATE INDEX IF NOT EXISTS ix_product_daily_sales_merged_on
                 ON {schema}.product_daily_sales (merged_on);
             CREATE INDEX IF NOT EXISTS ix_orders_merged_on ON {schema}.orders (merged_on);
+        """
 
-            CREATE OR REPLACE VIEW {schema}.product_daily_sales_view AS
+    def sales_query(self, ctx):
+        schema = ctx.engine.dialect.identifier_preparer.quote_identifier(next(iter(self.sources))[0])
+        return f"""
             SELECT "Date", "Product", SUM("Amount") AS "Amount",
                    false AS is_deleted, array_agg("Order" ORDER BY "Order") AS order_ids
               FROM {schema}.orders
              WHERE NOT is_deleted
-             GROUP BY "Date", "Product";
+             GROUP BY "Date", "Product"
         """
 
     def groups_to_handle_sql(self, ctx):
@@ -86,7 +89,7 @@ class ProductDailySales(MartHandler):
         groups_to_handle = text(self.groups_to_handle_sql(ctx)).bindparams(watermark=ctx.watermark)
         with DBMerge(ctx.engine, tracker=ctx.tracker, lease_handle=ctx.lease_handle,
                      table_name='product_daily_sales', schema=schema,
-                     source_table_name='product_daily_sales_view', source_schema=schema,
+                     source_query=self.sales_query(ctx),
                      key=['Date', 'Product'], delete_mode='mark',
                      delete_mark_field='is_deleted', delete_mark_values={'Amount': None},
                      data_types={'merged_on': DateTime(timezone=True),
@@ -101,21 +104,14 @@ class ProductDailySales(MartHandler):
         for (period,) in self.query(ctx, self.rebuild_blocks_sql(ctx)):
             ends = date(period.year + 1, 1, 1) if period.month == 12 else date(
                 period.year, period.month + 1, 1)
-            yield period.strftime('%Y-%m'), period, ends
+            yield period, ends
 
     def rebuild(self, ctx):
         schema = next(iter(self.sources))[0]
-        blocks = self.rebuild_blocks(ctx) if ctx.rebuild_periods is None else (
-            (f'period-{index:020d}', begin, end)
-            for index, (begin, end) in enumerate(ctx.rebuild_periods, 1))
-        for label, period, ends in blocks:
-            if ctx.rebuild_from and label <= ctx.rebuild_from:
-                continue
-            ctx.logger.info('Mart %s: Rebuild block started (%s)',
-                            '.'.join(part for part in ctx.destination if part is not None), label)
+        for label, period, ends in self.iter_rebuild_blocks(ctx):
             with DBMerge(ctx.engine, tracker=ctx.tracker, lease_handle=ctx.lease_handle,
                          table_name='product_daily_sales', schema=schema,
-                         source_table_name='product_daily_sales_view', source_schema=schema,
+                         source_query=self.sales_query(ctx),
                          key=['Date', 'Product'], delete_mode='mark',
                          delete_mark_field='is_deleted', delete_mark_values={'Amount': None},
                          data_types={'merged_on': DateTime(timezone=True),

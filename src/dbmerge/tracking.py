@@ -153,9 +153,6 @@ def _tracking_table(metadata: MetaData, name: str, schema: str | None) -> Table:
         Column("heartbeat_at", DateTime(timezone=True), nullable=False),
         # Whether the merge actually wrote rows (inserted + updated + deleted > 0). Set on finish.
         Column("changed", Boolean, nullable=True),
-        # For a mart merge: the watermark recorded on success — the upper bound of the window it
-        # processed, and where the next mart update starts from. A recovered row never has one.
-        Column("watermark", DateTime(timezone=True), nullable=True),
         schema=schema,
     )
 
@@ -230,6 +227,7 @@ class MergeTracker:
         self._ensure_schema()
         self._ensure_table()
         self._backfill_changes()
+        self._migrate_watermarks()
 
         self._in_flight: set[str] = set()
         # RLock: _begin holds the lock while _ensure_heartbeat takes it again to check-and-create
@@ -336,7 +334,7 @@ class MergeTracker:
                 if lease_handle is not None:
                     lease_handle.check()
                 changed = not (result is False or isinstance(result, Number) and result == 0)
-                finished_at = self._finish(row_id, table_name, changed, None,
+                finished_at = self._finish(row_id, table_name, changed,
                                            destination_schema)
             except BaseException:
                 self._abandon(row_id)
@@ -426,14 +424,13 @@ class MergeTracker:
             self._ensure_heartbeat()
         return row_id, now
 
-    def _finish(self, row_id: str, table_name: str, changed: bool,
-                watermark: datetime | None, schema: str = "") -> datetime:
+    def _finish(self, row_id: str, table_name: str, changed: bool, schema: str = "") -> datetime:
         # On SQL Server/MySQL pruning scans can deadlock with another destination's finish
         # even though the operation rows differ. Only retry this rolled-back journal
         # transaction: the user's write has already committed and must not run again.
         for attempt in range(5):
             try:
-                return self._finish_transaction(row_id, table_name, changed, watermark, schema)
+                return self._finish_transaction(row_id, table_name, changed, schema)
             except DBAPIError as exc:
                 message = str(exc.orig).lower()
                 deadlock = (self.engine.dialect.name == "mssql"
@@ -446,8 +443,7 @@ class MergeTracker:
                                self.engine.dialect.name, attempt + 1)
                 time.sleep(0.05 * 2 ** attempt)
 
-    def _finish_transaction(self, row_id: str, table_name: str, changed: bool,
-                            watermark: datetime | None, schema: str = "") -> datetime:
+    def _finish_transaction(self, row_id: str, table_name: str, changed: bool, schema: str = "") -> datetime:
         """Mark the row finished, replace earlier finished rows of the table, stop its heartbeat."""
         t = self.table
         with self.engine.connect() as conn:
@@ -455,7 +451,7 @@ class MergeTracker:
             row = conn.execute(select(t.c.schema, t.c.table_name, t.c.scope)
                                .where(t.c.id == row_id)).one()
             conn.execute(update(t).where(t.c.id == row_id)
-                         .values(finished_at=now, changed=changed, watermark=watermark))
+                         .values(finished_at=now, changed=changed))
             if changed:
                 self._publish_change(conn, row.table_name, row.schema, row.scope, now)
             # One finished row per table: the just-finished merge replaces every earlier finished
@@ -527,14 +523,41 @@ class MergeTracker:
             self._ensure_change_row(row.table_name, row.schema, row.scope)
             with self.engine.begin() as conn:
                 self._publish_change(conn, row.table_name, row.schema, row.scope, row.changed_at)
-        if "watermark" in columns:
-            with self.engine.connect() as conn:
-                progress = conn.execute(select(t.c.table_name, t.c.schema,
-                    func.max(t.c.watermark).label("watermark"))
-                    .where(_operation_rows(t), t.c.watermark.is_not(None))
-                    .group_by(t.c.table_name, t.c.schema)).all()
-            for row in progress:
-                self.mark_watermark(row.table_name, row.watermark, schema=row.schema)
+
+    def _migrate_watermarks(self):
+        """Move legacy progress without dropping a column from existing journals."""
+        from .lease import _retry_mssql_lease_deadlock
+        from .mart import _advance_watermark, _ensure_marts_table, _ensure_state_row
+
+        t = self.table
+        columns = {column['name'] for column in inspect(self.engine).get_columns(t.name, schema=t.schema)}
+        if not {'watermark', 'table_name', 'schema'} <= columns:
+            return
+        legacy = _tracking_table(MetaData(), t.name, t.schema)
+        legacy.append_column(Column('watermark', DateTime(timezone=True)))
+        stamp = legacy.c.watermark
+        eligible = or_(_operation_rows(legacy), legacy.c.row_kind == 'watermark')
+        with self.engine.connect() as conn:
+            rows = conn.execute(select(legacy.c.table_name, legacy.c.schema, func.max(stamp).label('watermark'))
+                                .where(eligible, stamp.is_not(None))
+                                .group_by(legacy.c.table_name, legacy.c.schema)).all()
+        if not rows:
+            return
+        marts = _ensure_marts_table(self.engine, self.schema)
+        for row in rows:
+            _ensure_state_row(self.engine, marts, row.schema, row.table_name)
+
+            def move():
+                with self.engine.begin() as conn:
+                    condition = (legacy.c.schema.is_(None) if row.schema is None
+                                 else legacy.c.schema == row.schema)
+                    # The copy and consumption commit together; a second startup cannot replay it.
+                    cleared = conn.execute(update(legacy).where(eligible, legacy.c.table_name == row.table_name,
+                        condition, stamp.is_not(None)).values(watermark=None))
+                    if cleared.rowcount:
+                        _advance_watermark(conn, marts, row.schema, row.table_name, row.watermark)
+
+            _retry_mssql_lease_deadlock(self.engine, move)
 
     def _abandon(self, row_id: str) -> None:
         """Stop refreshing the row after a failed merge. The row stays, finished_at stays NULL."""
@@ -631,7 +654,7 @@ class MergeTracker:
         with self.engine.connect() as conn:
             row = conn.execute(
                 select(t.c.table_name, t.c.schema, t.c.started_at, t.c.finished_at,
-                       t.c.changed, t.c.watermark, t.c.scope)
+                       t.c.changed, t.c.scope)
                 .where(*conds)
                 .order_by(t.c.finished_at.desc())
                 .limit(1)).first()
@@ -639,24 +662,24 @@ class MergeTracker:
             return None
         return MergeRecord(table_name=row.table_name, schema=row.schema,
                            started_at=row.started_at, finished_at=row.finished_at,
-                           changed=bool(row.changed), watermark=row.watermark, scope=row.scope)
+                           changed=bool(row.changed), watermark=None, scope=row.scope)
 
     def watermark(self, table_names: str | Iterable[str],
                   schema: str | None = None) -> datetime | None:
         """Return the greatest saved consumer watermark, or None if none is present.
 
         ``table_names`` is a single name or an iterable of names (normally one mart
-        destination). Ordinary merges and crash recovery do not advance progress;
-        reads also include watermarks stored in legacy operation rows.
+        destinations). Ordinary merges and crash recovery do not advance progress.
         """
         names = _as_names(table_names)
         if not names:
             return None
-        t = self.table
-        conds = [t.c.table_name.in_(names), t.c.watermark.is_not(None),
-                 or_(_operation_rows(t), t.c.row_kind == "watermark")]
+        t = self._existing_marts_table()
+        if t is None:
+            return None
+        conds = [t.c.table_name.in_(names)]
         if schema is not None:
-            conds.append(_matches_column(t.c.schema, schema))
+            conds.append(t.c.schema == (schema or " "))
         with self.engine.connect() as conn:
             return conn.scalar(select(func.max(t.c.watermark)).where(*conds))
 
@@ -718,13 +741,13 @@ class MergeTracker:
     def reset(self, table_name: str, schema: str | None = None) -> int:
         """Clear finished operations, saved watermarks and change marks for a table.
 
-        Active operations and rebuild requests/cursors are not reset. Use
+        Active operations and rebuild requests are not reset. Use
         ``request_rebuild()`` to ask an existing mart to rebuild.
         """
         t = self.table
+        marts = self._existing_marts_table()
         with self.engine.begin() as conn:
-            conds = [or_(_operation_rows(t), t.c.row_kind == "watermark"),
-                     t.c.table_name == table_name, t.c.finished_at.is_not(None)]
+            conds = [_operation_rows(t), t.c.table_name == table_name, t.c.finished_at.is_not(None)]
             if schema is not None:
                 conds.append(_matches_column(t.c.schema, schema))
             result = conn.execute(delete(t).where(*conds))
@@ -734,7 +757,18 @@ class MergeTracker:
                 change_conds.append(_matches_column(c.c.schema, schema))
             # Keep stable rows: active operations may still need to publish into them.
             conn.execute(update(c).where(*change_conds).values(changed_at=None))
+            if marts is not None:
+                mart_conds = [marts.c.table_name == table_name]
+                if schema is not None:
+                    mart_conds.append(marts.c.schema == (schema or " "))
+                conn.execute(update(marts).where(*mart_conds).values(watermark=None))
         return result.rowcount
+
+    def _existing_marts_table(self):
+        from .mart import MARTS_TABLE, _ensure_marts_table
+
+        if inspect(self.engine).has_table(MARTS_TABLE, self.schema):
+            return _ensure_marts_table(self.engine, self.schema)
 
     def mark_watermark(self, table_name: str, watermark: datetime,
                        schema: str | None = None, *, lease_handle=None) -> None:
@@ -744,29 +778,21 @@ class MergeTracker:
         progress publication, not arbitrary destination writes (which still require idempotence).
         """
         from .lease import _retry_mssql_lease_deadlock
+        from .mart import _advance_watermark, _ensure_marts_table, _ensure_state_row
 
-        _retry_mssql_lease_deadlock(self.engine, lambda: self._mark_watermark_once(
-            table_name, watermark, schema, lease_handle))
+        table = _ensure_marts_table(self.engine, self.schema)
+        _ensure_state_row(self.engine, table, schema, table_name)
 
-    def _mark_watermark_once(self, table_name, watermark, schema, lease_handle) -> None:
-        key = "watermark:" + self._change_key(table_name, schema, None)[7:61]
-        t = self.table
-        with self.engine.begin() as conn:
-            now = _coerce_datetime(conn.scalar(select(_now_expr(self.engine))))
-            if lease_handle is not None:
-                lease_handle.validate(self)
-                lease_handle.guard_progress(conn)
-            previous = conn.scalar(select(t.c.watermark).where(t.c.id == key))
-            if previous is not None:
-                stamp = literal(watermark, type_=t.c.watermark.type)
-                if self.engine.dialect.name == "cockroachdb":
-                    stamp = cast(stamp, t.c.watermark.type)
-                conn.execute(update(t).where(t.c.id == key).values(watermark=case(
-                    (t.c.watermark < stamp, stamp), else_=t.c.watermark)))
-            else:
-                conn.execute(insert(t).values(id=key, row_kind="watermark", owner=self.owner,
-                    table_name=table_name, schema=schema or "", started_at=now,
-                    heartbeat_at=now, finished_at=now, changed=False, watermark=watermark))
+        if lease_handle is not None:
+            lease_handle.validate(self)
+
+        def commit():
+            with self.engine.begin() as conn:
+                if lease_handle is not None:
+                    lease_handle.guard_progress(conn)
+                _advance_watermark(conn, table, schema, table_name, watermark)
+
+        _retry_mssql_lease_deadlock(self.engine, commit)
 
     # ------------------------------------------------------------------ lease
 

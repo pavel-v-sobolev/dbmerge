@@ -3,8 +3,8 @@
 Configure the connection string and MARTS entries below. Each configured bound
 method may use its own poll interval. A shared tracker stays open until all
 workers stop. Source writes must use the same journal. Importing opens no connections.
-Enable loops only after sources are ready: a missing watermark triggers an initial
-rebuild even when the source-change journal is empty.
+Enable loops only after sources are ready. If they were loaded without tracking,
+request a full rebuild explicitly; a missing watermark alone does not start one.
 """
 
 import signal
