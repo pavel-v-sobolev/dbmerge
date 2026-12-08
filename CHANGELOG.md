@@ -4,14 +4,24 @@ All notable changes to DBMerge. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## [2.9.0] - 2026-12-08
+
 ### Added
 - `MartHandler.run_once(rebuild_periods=[(begin, end_exclusive), ...])` requests a rebuild of selected periods without advancing the global watermark. Without explicit periods, the handler keeps its own rebuild partitioning.
 - `DBMerge(con=...)` accepts a SQLAlchemy engine or an open connection. Existing `engine=` calls are unchanged. PostgreSQL and SQLite merges into an existing target can participate in the caller's active transaction. For SQLite, the transaction must already be active in the driver, not just in SQLAlchemy.
 
 ### Changed
-- Store consumer watermarks in `dbmerge_marts`, alongside rebuild state. Stop old workers before upgrading; tracker startup moves legacy watermarks without dropping the old journal column. `MergeTracker.watermark()` and `mark_watermark()` are unchanged.
+- Store consumer watermarks in `dbmerge_marts`, alongside pending rebuild requests. `MergeTracker.watermark()` and `mark_watermark()` are unchanged.
 - Marts without a saved watermark wait for tracked source changes and then run incrementally from `EPOCH`. Rebuilds require an explicit request. An interrupted rebuild remains pending and starts from its first block on the next pass; block labels are logged, not stored as checkpoints.
+- `MartContext.rebuild_from` is removed. `rebuild(ctx)` still yields a label after each committed block. `iter_rebuild_blocks(ctx)` generates labels from the two boundaries, without block numbers.
 - Log `Change block started` before incremental processing and `Rebuild block started` before default rebuilds and monthly writes in the PostgreSQL and ClickHouse examples.
+
+### Fixed
+- Preserve staging input across CockroachDB serialization retries.
+- Honor process-wide shutdown during mart registration. Retry rolled-back lease and progress transactions on SQL Server, MySQL and MariaDB when the driver reports a deadlock, without replaying the handler. Log busy mart leases at INFO.
+
+### Upgrade
+- Tracking, marts and leases remain **beta**. Stop old workers before upgrading a shared journal. Tracker startup moves legacy watermarks without dropping the old journal column. Unfinished rebuilds are requeued from the first block unless a newer request is already pending.
 
 ## [2.8.0] - 2026-12-01
 
