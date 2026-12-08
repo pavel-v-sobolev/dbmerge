@@ -97,14 +97,20 @@ class ProductDailySales(MartHandler):
             merge.exec(source_condition=source_key.in_(groups_to_handle),
                        delete_condition=target_key.in_(groups_to_handle))
 
-    def rebuild(self, ctx):
-        schema = next(iter(self.sources))[0]
+    def rebuild_blocks(self, ctx):
         for (period,) in self.query(ctx, self.rebuild_blocks_sql(ctx)):
-            label = period.strftime('%Y-%m')
-            if ctx.rebuild_from and label <= ctx.rebuild_from:
-                continue
             ends = date(period.year + 1, 1, 1) if period.month == 12 else date(
                 period.year, period.month + 1, 1)
+            yield period.strftime('%Y-%m'), period, ends
+
+    def rebuild(self, ctx):
+        schema = next(iter(self.sources))[0]
+        blocks = self.rebuild_blocks(ctx) if ctx.rebuild_periods is None else (
+            (f'period-{index:020d}', begin, end)
+            for index, (begin, end) in enumerate(ctx.rebuild_periods, 1))
+        for label, period, ends in blocks:
+            if ctx.rebuild_from and label <= ctx.rebuild_from:
+                continue
             ctx.logger.info('Mart %s: Rebuild block started (%s)',
                             '.'.join(part for part in ctx.destination if part is not None), label)
             with DBMerge(ctx.engine, tracker=ctx.tracker, lease_handle=ctx.lease_handle,

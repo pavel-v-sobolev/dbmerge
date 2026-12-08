@@ -5,6 +5,7 @@ All notable changes to DBMerge. The format follows [Keep a Changelog](https://ke
 ## [Unreleased]
 
 ### Added
+- `MartHandler.run_once(rebuild_periods=[(begin, end_exclusive), ...])` requests a resumable rebuild of selected periods without advancing the global watermark. Without explicit periods, the handler keeps its own rebuild partitioning.
 - `DBMerge(con=...)` accepts a SQLAlchemy engine or an open connection. Existing `engine=` calls are unchanged. PostgreSQL and SQLite merges into an existing target can participate in the caller's active transaction. For SQLite, the transaction must already be active in the driver, not just in SQLAlchemy.
 
 ### Changed

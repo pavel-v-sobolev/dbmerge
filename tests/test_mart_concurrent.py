@@ -231,6 +231,20 @@ def test_changes_finish_before_full_and_stale_snapshot_is_skipped(concurrent, ac
     assert totals(full) == expected
 
 
+def test_explicit_rebuild_periods_override_months(concurrent):
+    orders, _, full, _, _, tracker, write = concurrent
+    outside = date(2026, 2, 1)
+    write(insert(orders).values([
+        dict(Order=1, Date=DAY, Product=1, Amount=10),
+        dict(Order=2, Date=outside, Product=1, Amount=20)]))
+    with patch.object(full, 'rebuild_blocks', side_effect=AssertionError('unexpected automatic slicing')):
+        assert full.run_once(rebuild_periods=[(DAY, outside)])
+    assert totals(full) == {(DAY, 1): (10, False)}
+    assert tracker.watermark(full.destination[1], schema=full.destination[0]) is None
+    assert full.run_once(rebuild=True)
+    assert totals(full) == {(DAY, 1): (10, False), (outside, 1): (20, False)}
+
+
 def test_full_resumes_months_and_preserves_changes_progress(concurrent, caplog):
     orders, changes, full, change_loop, full_loop, tracker, write = concurrent
     write(insert(orders).values([

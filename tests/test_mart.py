@@ -1253,6 +1253,7 @@ def test_handler_run_once_rebuild_without_source_changes(engine, tracker, separa
         def rebuild(self, ctx):
             assert ctx.full_rebuild
             assert ctx.engine is engine
+            assert ctx.rebuild_periods is None
             seen.append('first')
             yield 'first'
             seen.append('second')
@@ -1271,6 +1272,82 @@ def test_handler_run_once_rebuild_without_source_changes(engine, tracker, separa
         tracking.close()
         if separate_tracking:
             tracking_engine.dispose()
+
+
+def test_handler_rebuild_periods_survive_busy_lease_and_resume(engine, tracker):
+    from datetime import date
+
+    periods = ((date(2026, 2, 1), date(2026, 2, 3)), (date(2026, 1, 1), date(2026, 1, 2)))
+    seen = []
+
+    class PeriodMart(MartHandler):
+        destination = 'period_mart'
+        sources = ['period_source']
+
+        def rebuild(self, ctx):
+            assert ctx.full_rebuild and ctx.rebuild_periods == periods
+            if not ctx.rebuild_from:
+                seen.append(ctx.rebuild_periods[0])
+                yield 'first'
+                raise RuntimeError('interrupted')
+            assert ctx.rebuild_from == 'first'
+            seen.append(ctx.rebuild_periods[1])
+            yield 'second'
+
+    tracker.exec(lambda: 1, destination='period_source')
+    holder = PeriodMart(engine, tracker=tracker).loop()
+    try:
+        assert holder._lease.acquire(holder.name)
+        assert not PeriodMart(engine, tracker=tracker).run_once(rebuild_periods=iter(periods))
+        assert rebuild_requested(engine, holder.destination, schema=tracker.schema)
+    finally:
+        holder.close()
+    with pytest.raises(RuntimeError, match='interrupted'):
+        PeriodMart(engine, tracker=tracker).run_once()
+    assert PeriodMart(engine, tracker=tracker).run_once()
+    assert seen == list(periods)
+    assert tracker.watermark('period_mart') is None
+    assert not rebuild_requested(engine, 'period_mart', schema=tracker.schema)
+
+
+def test_handler_rebuild_periods_validate_before_enqueuing(engine, tracker):
+    from datetime import date, datetime, timezone
+
+    handler = RecordingHandler(engine, tracker=tracker)
+    begin, end = date(2026, 1, 1), date(2026, 1, 2)
+    for periods in ([], [(end, begin)], [(begin, begin)], [(begin,)],
+                    [(begin, datetime(2026, 1, 2))],
+                    [(datetime(2026, 1, 1), datetime(2026, 1, 2, tzinfo=timezone.utc))]):
+        with pytest.raises(IncorrectParameter, match='rebuild_periods'):
+            handler.run_once(rebuild_periods=periods)
+    assert not rebuild_requested(engine, handler.destination, schema=tracker.schema)
+
+
+def test_full_rebuild_request_does_not_replace_active_periods(engine, tracker):
+    from datetime import date
+
+    periods = ((date(2026, 1, 1), date(2026, 2, 1)),)
+    seen = []
+
+    class PeriodMart(MartHandler):
+        destination = 'queued_rebuild'
+        sources = ['source']
+
+        def rebuild(self, ctx):
+            seen.append((ctx.rebuild_periods, ctx.rebuild_from))
+            if ctx.rebuild_periods is not None and not ctx.rebuild_from:
+                yield 'period'
+                raise RuntimeError('interrupted')
+            if ctx.rebuild_periods is None:
+                yield 'all'
+
+    mart = PeriodMart(engine, tracker=tracker)
+    with pytest.raises(RuntimeError, match='interrupted'):
+        mart.run_once(rebuild_periods=periods)
+    assert mart.run_once(rebuild=True)
+    assert rebuild_requested(engine, mart.destination, schema=tracker.schema)
+    assert mart.run_once()
+    assert seen == [(periods, None), (periods, 'period'), (None, None)]
 
 
 def test_handler_rebuild_busy_lease_keeps_request(engine, tracker, caplog):

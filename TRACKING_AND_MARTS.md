@@ -346,6 +346,7 @@ class MartContext:
     full_rebuild: bool         # True during a requested or resumed rebuild
     lease_handle: LeaseHandle | None  # borrowed pass acquisition
     rebuild_from: str | None  # last saved block label, if resuming
+    rebuild_periods: tuple | None  # explicit (begin, end_exclusive) ranges, in caller order
 ```
 
 ## Reliability tests and CI
@@ -451,6 +452,7 @@ handler or overwrite existing progress. The primary key is the pair
 | `rebuild_cursor` | `String(255)`, NULL | Label of the last successfully completed rebuild block, exposed to the handler as `ctx.rebuild_from`. `NULL` means no active resumable rebuild; `""` means a rebuild has started but no block has finished yet (stored as `" "` on Oracle). Each yielded block label replaces it; successful completion clears it. |
 | `rebuild_request` | `String(36)`, NULL | UUID of the latest explicit rebuild request. Distinguishes a request being started from a newer request arriving concurrently, so the newer one is not lost. `NULL` before any explicit request; a retained token is not itself a pending-request flag. |
 | `rebuild_boundary` | `DateTime(timezone=True)`, NULL | Safe source boundary captured when a rebuild starts. Retained across interruptions so resuming does not move that rebuild's boundary; used to commit progress on completion. This is a source-processing boundary, not a completion timestamp. |
+| `requested_rebuild_periods`, `active_rebuild_periods` | `Text`, NULL | Serialized half-open ranges for the pending request and the active rebuild respectively. A NULL range list means the mart decides how to split a full rebuild. An active plan is not replaced by a newer request. |
 
 ## Reference
 
@@ -586,6 +588,30 @@ It calls `mart.run_once(rebuild=True)` without source-change checks. A busy leas
 leaves the request pending; an interrupted rebuild resumes its cursor rather than
 starting again from the first block. It closes the tracker and disposes the engine
 even when a pass fails.
+
+To rebuild only selected periods, pass `(begin, end_exclusive)` pairs. The argument
+itself requests a rebuild; `rebuild=True` is not required:
+
+```python
+from datetime import date
+
+mart.run_once(rebuild_periods=[
+    (date(2026, 1, 10), date(2026, 1, 20)),
+    (date(2026, 2, 1), date(2026, 3, 1)),
+])
+```
+
+The ranges are passed to `rebuild(ctx)` as `ctx.rebuild_periods`, in caller order.
+The handler must apply them to its reads and writes and use stable block labels
+for resume. Endpoints must be comparable pairs of `date` or `datetime` with
+`begin < end_exclusive`; an empty list is rejected. Without the argument,
+`run_once(rebuild=True)` uses the handler's own partitioning (monthly in the
+PostgreSQL and ClickHouse examples, a single block in the default handler).
+Plain `run_once()` still processes pending work only. A scoped request survives
+a busy lease or interruption and does not advance the mart's global watermark
+or run incremental processing between its blocks.
+Upgrade all workers for the same mart before submitting scoped requests; older
+workers do not understand a stored period list.
 
 Both one-shot examples construct their tracker explicitly and close it before
 disposing their engines. The continuous `examples/runner_marts.py` stops and joins workers,
