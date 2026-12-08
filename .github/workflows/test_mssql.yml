@@ -9,7 +9,8 @@ on:
 jobs:
   test_mssql:
     name: ${{ matrix.suite }} — ${{ matrix.engine }}, SQLAlchemy ${{ matrix.sqlalchemy }}
-    timeout-minutes: 30
+    # pymssql has no bulk loader, so the shared merge suite can exceed 30 minutes.
+    timeout-minutes: ${{ matrix.suite == 'merge' && matrix.engine == 'mssql-pymssql' && 60 || 30 }}
     runs-on: ubuntu-latest
 
     strategy:
@@ -76,4 +77,11 @@ jobs:
         env:
           DBMERGE_TEST_ENGINES: ${{ matrix.engine }}
         run: |
-          uv run --no-sync pytest ${{ matrix.suite == 'tracking' && 'tests/test_tracking.py tests/test_mart.py' || 'tests/test_all.py' }} -v --tb=short
+          uv run --no-sync pytest ${{ matrix.suite == 'tracking' && 'tests/test_tracking.py tests/test_mart.py' || 'tests/test_all.py' }} -v --tb=short --durations=20 --junitxml=mssql-pytest.xml
+
+      - name: Save pytest report on failure
+        if: ${{ failure() && hashFiles('mssql-pytest.xml') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: mssql-${{ matrix.suite }}-${{ matrix.engine }}-sqlalchemy-${{ matrix.sqlalchemy }}
+          path: mssql-pytest.xml
