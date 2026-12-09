@@ -1,6 +1,6 @@
 # Аудит dbmerge
 
-Открытая задача: [`run_once(rebuild=True)` и передача пересборки фоновому процессу при занятом lease](mart-rebuild-lease-handoff.md).
+Исправлено в исходниках: [`run_once(rebuild=True)` больше не передаёт пересборку фоновому процессу](mart-rebuild-lease-handoff.md).
 
 [Подготовка релиза 2.6.0, migration notes и чек-лист](release-2.6.0.md).
 

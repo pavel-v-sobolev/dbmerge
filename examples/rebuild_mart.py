@@ -1,8 +1,7 @@
 """One-off full rebuild: python examples/rebuild_mart.py.
 
-Configure the connection first. Sources must already exist. An interrupted rebuild
-starts over on the next pass. If another worker owns the lease, the request stays
-pending; this script does not wait for that worker to finish.
+Configure the connection first. Sources must already exist. If the lease is busy
+or the rebuild is interrupted, rerun this script. It does not queue a request.
 """
 
 from sqlalchemy import create_engine
@@ -17,6 +16,6 @@ if __name__ == '__main__':
         with MergeTracker(engine) as tracker:
             mart = ProductDailySales(engine, tracker=tracker)
             if not mart.run_once(rebuild=True):
-                print('No pass ran here; another worker may be handling the rebuild request.')
+                print('No rebuild pass ran; no request was queued.')
     finally:
         engine.dispose()

@@ -4,6 +4,9 @@ All notable changes to DBMerge. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+### Fixed
+- `MartHandler.run_once(rebuild=True)` and `run_once(rebuild_periods=...)` attempt a local rebuild without queuing or consuming a shared request. Retry the explicit call if needed; use `request_rebuild()` to queue a full rebuild for any worker.
+
 ## [2.9.0] - 2026-12-08
 
 ### Added

@@ -76,15 +76,17 @@ first working pass; make it safe to run again in a new loop.
 | Call | What it does |
 |---|---|
 | `mart.run_once()` | Processes pending work only. Without a saved watermark, the first incremental pass starts at `EPOCH` **if a source change was tracked**. A missing watermark alone does not trigger a rebuild. |
-| `mart.run_once(rebuild=True)` | Requests a full rebuild and attempts a pass. Use it to load existing sources that were populated without tracking. |
-| `mart.run_once(rebuild_periods=[(begin, end_exclusive)])` | Requests a [selective rebuild](#rebuild-all-data-or-selected-periods) and attempts a pass without advancing the global watermark. |
+| `mart.run_once(rebuild=True)` | Attempts a full rebuild in this call only. Use it to load existing sources that were populated without tracking. |
+| `mart.run_once(rebuild_periods=[(begin, end_exclusive)])` | Attempts a [selective rebuild](#rebuild-all-data-or-selected-periods) in this call only, without advancing the global watermark. |
 | `mart.run_forever(poll_interval=2.0)` | Polls for changes and rebuild requests until stopped. |
 
 `run_once()` returns `False` if no pass was needed or it was skipped because of
 lease contention. `True` means the pass ran, not necessarily that a rebuild
 finished: shutdown can stop it after a committed block. Errors other than lease
-contention propagate.
-To queue a full rebuild without running a pass, use:
+contention propagate. A rebuild passed to `run_once()` neither queues work for
+another worker nor consumes an existing request. Retry it explicitly after
+contention, interruption, or failure.
+To queue a full rebuild for any worker, use:
 
 ```python
 from dbmerge import request_rebuild
@@ -93,8 +95,8 @@ request_rebuild(tracker.engine, mart.destination, schema=tracker.schema)
 ```
 
 `rebuild_requested(tracker.engine, mart.destination, schema=tracker.schema)`
-checks for a pending request. It stays true while the pass is running and does
-not tell you whether a worker currently holds the lease. Do not edit the service
+checks for a pending request, not for a local rebuild or an active lease.
+It stays true while a queued rebuild is running. Do not edit the service
 tables to request a rebuild.
 
 ### Write an incremental handler
@@ -124,7 +126,7 @@ from datetime import date
 mart.run_once(rebuild_periods=[(date(2026, 1, 10), date(2026, 1, 20))])
 ```
 
-The iterable itself requests a rebuild; `rebuild=True` is not needed. It must
+The iterable itself selects a rebuild; `rebuild=True` is not needed. It must
 contain at least one pair. Both endpoints in a pair must be `date` values or
 comparable `datetime` values, with `begin < end_exclusive`. Each interval is
 half-open: include the beginning and exclude the end.
@@ -138,9 +140,9 @@ source reads and destination reconciliation,
 then yield the generated label after commit. Custom generators can instead use
 `ctx.rebuild_periods` directly.
 
-Requests survive contention and interruption. Call plain `run_once()` to retry
-a pending request from its first block. A new request replaces the pending one
-without changing a pass already running. Full rebuilds can run incremental work
+Queued requests survive contention and interruption. Call plain `run_once()` to
+retry a queued request from its first block. A new `request_rebuild()` replaces
+the pending one without changing a pass already running. Full rebuilds can run incremental work
 between blocks and publish their start boundary on completion without moving
 progress backwards.
 **Selective rebuilds neither advance the global watermark nor run incremental
@@ -155,7 +157,7 @@ From a checkout, edit the connection settings and use a disposable database.
 | [Seed PostgreSQL](examples/seed_product_daily_sales.py) | Load demo orders and journal the writes. |
 | [PostgreSQL mart](examples/product_daily_sales.py) | Run one pass; sum sales per day and product across all shops. |
 | [ClickHouse mart](examples/product_daily_sales_clickhouse.py) | Same mart with a PostgreSQL source mapping and journal. Read the result with `FINAL` and filter out tombstones. |
-| [Rebuild script](examples/rebuild_mart.py) | Request a one-off full rebuild. |
+| [Rebuild script](examples/rebuild_mart.py) | Attempt a one-off full rebuild without queuing it. |
 | [Continuous runner](examples/runner_marts.py) | Poll and stop workers on `SIGINT` or `SIGTERM`. |
 
 Run the seed script before the one-pass PostgreSQL example; use the same source

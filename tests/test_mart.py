@@ -1246,6 +1246,7 @@ def test_handler_run_once_rebuild_without_source_changes(engine, tracker, separa
             assert ctx.full_rebuild
             assert ctx.engine is engine
             assert ctx.rebuild_periods is None
+            assert not rebuild_requested(ctx.tracker.engine, ctx.destination, schema=ctx.tracker.schema)
             seen.append('first')
             yield 'first'
             seen.append('second')
@@ -1259,6 +1260,7 @@ def test_handler_run_once_rebuild_without_source_changes(engine, tracker, separa
         assert mart.run_once(rebuild=True)
         assert seen == ['first', 'second']
         assert not rebuild_requested(tracking_engine, mart.destination, schema=tracking_schema)
+        assert tracking.watermark(mart.destination[1]) is not None
         assert not mart.run_once()
     finally:
         tracking.close()
@@ -1266,7 +1268,7 @@ def test_handler_run_once_rebuild_without_source_changes(engine, tracker, separa
             tracking_engine.dispose()
 
 
-def test_handler_rebuild_periods_survive_busy_lease_and_restart(engine, tracker):
+def test_handler_rebuild_periods_retry_is_local_and_restarts_from_first_block(engine, tracker):
     from datetime import date
 
     periods = ((date(2026, 2, 1), date(2026, 2, 3)), (date(2026, 1, 1), date(2026, 1, 2)))
@@ -1281,30 +1283,26 @@ def test_handler_rebuild_periods_survive_busy_lease_and_restart(engine, tracker)
 
         def rebuild(self, ctx):
             assert ctx.full_rebuild and ctx.rebuild_periods == periods
+            assert not rebuild_requested(ctx.tracker.engine, ctx.destination, schema=ctx.tracker.schema)
             for label, begin, end in self.iter_rebuild_blocks(ctx):
                 seen.append((label, begin, end))
                 yield label
                 if len(seen) == 1:
                     raise RuntimeError('interrupted')
 
-    tracker.exec(lambda: 1, destination='period_source')
-    holder = PeriodMart(engine, tracker=tracker).loop()
-    try:
-        assert holder._lease.acquire(holder.name)
-        assert not PeriodMart(engine, tracker=tracker).run_once(rebuild_periods=iter(periods))
-        assert rebuild_requested(engine, holder.destination, schema=tracker.schema)
-    finally:
-        holder.close()
+    mart = PeriodMart(engine, tracker=tracker)
     with pytest.raises(RuntimeError, match='interrupted'):
-        PeriodMart(engine, tracker=tracker).run_once()
-    assert PeriodMart(engine, tracker=tracker).run_once()
+        mart.run_once(rebuild_periods=iter(periods))
+    assert not rebuild_requested(engine, mart.destination, schema=tracker.schema)
+    assert not mart.run_once()
+    assert mart.run_once(rebuild_periods=periods)
     assert seen == [(f'{begin.isoformat()}..{end.isoformat()}', begin, end)
                     for begin, end in (periods[0], *periods)]
     assert tracker.watermark('period_mart') is None
     assert not rebuild_requested(engine, 'period_mart', schema=tracker.schema)
 
 
-def test_handler_rebuild_periods_validate_before_enqueuing(engine, tracker):
+def test_handler_rebuild_periods_validate_before_running(engine, tracker):
     from datetime import date, datetime, timezone
 
     handler = RecordingHandler(engine, tracker=tracker)
@@ -1317,9 +1315,11 @@ def test_handler_rebuild_periods_validate_before_enqueuing(engine, tracker):
     assert not rebuild_requested(engine, handler.destination, schema=tracker.schema)
 
 
-def test_full_rebuild_request_supersedes_failed_periods(engine, tracker):
+def test_local_full_rebuild_preserves_queued_periods(engine, tracker):
     from datetime import date
+    from dbmerge.mart import _request_rebuild
 
+    periods = ((date(2026, 1, 1), date(2026, 2, 1)),)
     periods = ((date(2026, 1, 1), date(2026, 2, 1)),)
     seen = []
 
@@ -1329,33 +1329,56 @@ def test_full_rebuild_request_supersedes_failed_periods(engine, tracker):
 
         def rebuild(self, ctx):
             seen.append(ctx.rebuild_periods)
-            if ctx.rebuild_periods is not None:
-                yield 'period'
-                raise RuntimeError('interrupted')
-            if ctx.rebuild_periods is None:
-                yield 'all'
+            yield 'block'
 
     mart = PeriodMart(engine, tracker=tracker)
-    with pytest.raises(RuntimeError, match='interrupted'):
-        mart.run_once(rebuild_periods=periods)
-    assert mart.run_once(rebuild=True)
+    # Older versions could leave a selective request in the shared queue.
+    _request_rebuild(engine, mart.destination, tracker.schema, '[["2026-01-01", "2026-02-01"]]')
+    loop = mart.loop()
+    try:
+        before = loop._read_rebuild_state()
+        assert mart.run_once(rebuild=True)
+        after = loop._read_rebuild_state()
+        assert after[:3] == before[:3]
+        assert after.watermark is not None
+        assert loop.run_if_pending()
+        assert loop._read_rebuild_state().watermark == after.watermark
+    finally:
+        loop.close()
     assert not rebuild_requested(engine, mart.destination, schema=tracker.schema)
-    assert seen == [periods, None]
+    assert seen == [None, periods]
 
 
-def test_handler_rebuild_busy_lease_keeps_request(engine, tracker, caplog):
-    from unittest.mock import patch
+@pytest.mark.parametrize('selective', [False, True])
+@pytest.mark.parametrize('queued', [False, True])
+def test_handler_local_rebuild_busy_lease_does_not_change_queue(engine, tracker, caplog, selective, queued):
+    from datetime import date
 
-    handler = RecordingHandler(engine, tracker=tracker)
+    seen = []
+
+    class RebuildMart(RecordingHandler):
+        def rebuild(self, ctx):
+            seen.append(ctx.rebuild_periods)
+            yield 'block'
+
+    handler = RebuildMart(engine, tracker=tracker)
     loop = handler.loop()
     name = loop._lease_prefix + ':rebuild'
     try:
+        if queued:
+            request_rebuild(engine, handler.destination, schema=tracker.schema)
+        before = loop._read_rebuild_state()
         assert loop._lease.acquire(name)
-        with patch('dbmerge.mart.MergeTracker', return_value=tracker), caplog.at_level('INFO', logger='dbmerge'):
-            assert handler.run_once(rebuild=True) is False
+        with caplog.at_level('INFO', logger='dbmerge'):
+            args = {'rebuild_periods': [(date(2026, 1, 1), date(2026, 2, 1))]} if selective else {'rebuild': True}
+            assert RebuildMart(engine, tracker=tracker).run_once(**args) is False
         assert any(record.levelname == 'INFO' and record.getMessage() ==
                    f'Mart {name}: skipped because the lease is busy' for record in caplog.records)
-        assert rebuild_requested(tracker.engine, handler.destination, schema=tracker.schema)
+        assert loop._read_rebuild_state() == before
+        assert not seen
+        loop._lease.release(name)
+        assert loop.run_if_pending() is queued
+        assert seen == ([None] if queued else [])
     finally:
         loop._lease.release(name)
         loop.close()
@@ -1416,14 +1439,16 @@ def test_example_entry_point_one_pass(example, tmp_path, monkeypatch):
     if example.endswith("clickhouse"):
         example_engines.append(create_engine(f"sqlite:///{tmp_path / 'tracking.sqlite'}"))
     try:
+        run_method = '_run_once' if example == 'rebuild_mart' else 'run_if_pending'
         with patch("sqlalchemy.create_engine", side_effect=example_engines) as create, \
-                patch.object(MartLoop, "run_if_pending", autospec=True, return_value=False) as run:
+                patch.object(MartLoop, run_method, autospec=True, return_value=False) as run:
             runpy.run_path(str(path), run_name="__main__")
             assert create.call_count == len(example_engines)
             run.assert_called_once()
             assert run.call_args.args[0].engine is destination_engine
             if example == 'rebuild_mart':
-                assert rebuild_requested(destination_engine, ('target', 'product_daily_sales'))
+                assert run.call_args.kwargs == {'rebuild': True, 'rebuild_periods': None}
+                assert not rebuild_requested(destination_engine, ('target', 'product_daily_sales'))
     finally:
         for engine in example_engines:
             engine.dispose()

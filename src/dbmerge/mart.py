@@ -17,7 +17,7 @@ idempotent — it may run again. The loop saves progress only after the whole ha
 with a lease check in the progress transaction.
 
 ``MartHandler.run_forever`` wraps a handler into a ``MartLoop`` with a lease and runs it
-until :func:`request_stop` is called. ``run_once(rebuild=True)`` requests a full rebuild.
+until :func:`request_stop` is called. ``run_once(rebuild=True)`` attempts a local full rebuild.
 """
 
 from __future__ import annotations
@@ -52,19 +52,19 @@ MARTS_TABLE = "dbmerge_marts"
 RebuildPeriod = tuple[date, date] | tuple[datetime, datetime]
 
 
-def _encode_rebuild_periods(periods: Iterable[RebuildPeriod]) -> str:
-    encoded = []
+def _validate_rebuild_periods(periods: Iterable[RebuildPeriod]) -> tuple[RebuildPeriod, ...]:
+    validated = []
     try:
         for begin, end in periods:
             if (not isinstance(begin, date) or not isinstance(end, date)
                     or isinstance(begin, datetime) != isinstance(end, datetime) or not begin < end):
                 raise ValueError
-            encoded.append([begin.isoformat(), end.isoformat()])
+            validated.append((begin, end))
     except (TypeError, ValueError) as exc:
         raise IncorrectParameter("rebuild_periods must contain (begin, end_exclusive) date or datetime pairs with begin < end") from exc
-    if not encoded:
+    if not validated:
         raise IncorrectParameter("rebuild_periods must not be empty; omit it for a full rebuild")
-    return json.dumps(encoded)
+    return tuple(validated)
 
 
 def _decode_rebuild_periods(value: str | None) -> tuple[RebuildPeriod, ...] | None:
@@ -390,6 +390,10 @@ class MartLoop:
 
     def run_if_pending(self) -> bool:
         """One exclusive pass. Disabled/stopped consumers keep their watermark for catch-up."""
+        return self._run_once()
+
+    def _run_once(self, *, rebuild: bool = False,
+                  rebuild_periods: tuple[RebuildPeriod, ...] | None = None) -> bool:
         with self._pass_lock:
             if self._closed or self._stop_requested() or not self.enabled:
                 return False
@@ -397,7 +401,7 @@ class MartLoop:
                 return False
             self._pass_thread = threading.get_ident()
             try:
-                return self._run_pass()
+                return self._run_pass(rebuild=rebuild, rebuild_periods=rebuild_periods)
             except LeaseBusy as exc:
                 _ensure_logger_handler()
                 logger.info("Mart %s: pass skipped because a required lease is busy (%s)", self.name, exc)
@@ -409,11 +413,11 @@ class MartLoop:
                 finally:
                     self._pass_thread = None
 
-    def _run_pass(self) -> bool:
+    def _run_pass(self, *, rebuild: bool, rebuild_periods: tuple[RebuildPeriod, ...] | None) -> bool:
         self.tracker.recover_abandoned()
 
         state = self._read_rebuild_state()
-        full_rebuild = state.full_rebuild_is_required
+        full_rebuild = rebuild or state.full_rebuild_is_required
 
         stored_watermark = state.watermark
         next_watermark = self._safe_boundary()
@@ -439,7 +443,8 @@ class MartLoop:
             destination=self.destination, sources=self.sources,
             watermark=watermark, next_watermark=next_watermark, full_rebuild=full_rebuild,
             lease_handle=self._current_handle(),
-            rebuild_periods=_decode_rebuild_periods(state.requested_rebuild_periods) if full_rebuild else None,
+            rebuild_periods=(rebuild_periods if rebuild else
+                             _decode_rebuild_periods(state.requested_rebuild_periods) if full_rebuild else None),
         )
 
         if self.setup is not None and not self._setup_done:
@@ -459,7 +464,7 @@ class MartLoop:
 
         _ensure_logger_handler()
         if full_rebuild:
-            self._run_rebuild(context, state.rebuild_request)
+            self._run_rebuild(context, state.rebuild_request, queued=not rebuild)
         else:
             self._process_changes(context)
             self._commit_watermark(context.next_watermark)
@@ -487,9 +492,21 @@ class MartLoop:
                                        table.c.watermark)
                                 .where(_marts_row_where(table, self._mart_schema, self._mart_name))).one()
 
-    def _run_rebuild(self, context: MartContext, request_token: str | None) -> None:
+    def _run_rebuild(self, context: MartContext, request_token: str | None, *, queued: bool) -> None:
         with self._operation_scope('rebuild'):
-            self._rebuild_blocks(context, request_token)
+            started = time.monotonic()
+            if not self._rebuild_blocks(context):
+                logger.info("Mart %s: rebuild stopped", self.name)
+                return
+            watermark = None if context.rebuild_periods is not None else context.next_watermark
+            if queued:
+                self._finish_rebuild(request_token, watermark)
+            elif watermark is not None:
+                self._commit_watermark(watermark)
+            else:
+                # Check that the lease is still ours even without progress to publish.
+                self._current_handle()
+            logger.info("Mart %s: rebuild finished in %.1fs", self.name, time.monotonic() - started)
 
     @contextmanager
     def _operation_scope(self, scope):
@@ -504,10 +521,9 @@ class MartLoop:
             logger.info("Mart %s: Change block started", self.name)
             self.process_changes(context)
 
-    def _rebuild_blocks(self, context: MartContext, request_token: str | None) -> None:
-        """Run the entire request; leave it pending on failure or interruption."""
+    def _rebuild_blocks(self, context: MartContext) -> bool:
+        """Run the blocks and report whether the rebuild completed."""
         targeted = context.rebuild_periods is not None
-        started = time.monotonic()
         if self.rebuild is None:
             if targeted:
                 raise IncorrectParameter("rebuild_periods requires a rebuild callback that handles periods")
@@ -521,8 +537,7 @@ class MartLoop:
             for label in blocks:
                 logger.info("Mart %s: rebuild block %s done", self.name, label)
                 if self._stop_requested():
-                    logger.info("Mart %s: rebuild stopped; request remains pending", self.name)
-                    return
+                    return False
                 if not targeted:
                     self._run_increment(context.next_watermark)
         finally:
@@ -530,8 +545,7 @@ class MartLoop:
             if close is not None:
                 close()
 
-        self._finish_rebuild(request_token, None if targeted else context.next_watermark)
-        logger.info("Mart %s: rebuild finished in %.1fs", self.name, time.monotonic() - started)
+        return True
 
     def _finish_rebuild(self, request_token, watermark):
         table = self._get_marts_table()
@@ -751,33 +765,34 @@ class MartHandler:
 
     def run_once(self, *, rebuild: bool = False,
                  rebuild_periods: Iterable[RebuildPeriod] | None = None) -> bool:
-        """Run one pending pass, optionally requesting a full rebuild first.
+        """Run one pending pass or attempt a rebuild in this call only.
 
         A rebuild runs all blocks from the beginning.
         Passing half-open rebuild_periods implies rebuild and exposes the periods
         as ctx.rebuild_periods. A scoped rebuild does not publish a global watermark.
         False means no work ran (for example, another worker holds the lease).
-        The rebuild request remains pending if this worker cannot acquire the lease.
+        With rebuild=True or rebuild_periods, no request is queued or consumed.
+        Use request_rebuild() to queue a full rebuild for any worker.
         Errors propagate; engines remain caller-owned.
         """
         if rebuild_periods is not None:
-            encoded = _encode_rebuild_periods(rebuild_periods)
+            periods = _validate_rebuild_periods(rebuild_periods)
             if type(self).rebuild is MartHandler.rebuild:
                 raise IncorrectParameter("rebuild_periods requires an overridden rebuild(ctx) that handles periods")
-            return self._run(continuous=False, rebuild=True, encoded_periods=encoded)
+            return self._run(continuous=False, rebuild=True, rebuild_periods=periods)
         return self._run(continuous=False, rebuild=rebuild)
 
-    def _run(self, poll_interval=2.0, *, continuous, rebuild=False, encoded_periods=None):
+    def _run(self, poll_interval=2.0, *, continuous, rebuild=False, rebuild_periods=None):
         tracker = self.tracker
         if tracker._closing or tracker._closed.is_set():
             raise IncorrectParameter("Cannot run a mart with a closed tracker")
-        if rebuild:
-            _request_rebuild(tracker.engine, self.destination, tracker.schema, encoded_periods)
         loop = self.loop(poll_interval=poll_interval)
         _running_loops.append(loop)
         try:
             if continuous:
                 loop.run_forever()
+            elif rebuild:
+                return loop._run_once(rebuild=True, rebuild_periods=rebuild_periods)
             else:
                 return loop.run_if_pending()
         finally:
