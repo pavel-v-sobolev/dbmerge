@@ -10,7 +10,7 @@ jobs:
   test_postgresql:
     name: ${{ matrix.suite }} — ${{ matrix.engine }}, SQLAlchemy ${{ matrix.sqlalchemy }}
     timeout-minutes: 30
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     strategy:
       fail-fast: false

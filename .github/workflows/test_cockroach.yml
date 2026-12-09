@@ -12,7 +12,7 @@ jobs:
     # Merge scenarios over the sample dataset exceed 30 minutes on hosted runners.
     # Keep the independent tracking suite on its shorter budget.
     timeout-minutes: ${{ matrix.suite == 'merge' && 90 || 30 }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     strategy:
       fail-fast: false

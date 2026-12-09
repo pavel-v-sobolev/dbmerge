@@ -11,7 +11,7 @@ jobs:
     name: ${{ matrix.suite }} — Python ${{ matrix.python }}, ${{ matrix.pyarrow && 'with' || 'without' }} pyarrow
     # The multi-engine, no-pyarrow merge job uses slow row-by-row staging loads.
     timeout-minutes: ${{ matrix.suite == 'merge' && 90 || 30 }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     strategy:
       fail-fast: false

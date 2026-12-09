@@ -9,7 +9,7 @@ on:
 jobs:
   test_clickhouse:
     name: ClickHouse ${{ matrix.clickhouse }}, SQLAlchemy ${{ matrix.sqlalchemy }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     strategy:
       fail-fast: false

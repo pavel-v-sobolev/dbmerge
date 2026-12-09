@@ -11,7 +11,7 @@ jobs:
     name: ${{ matrix.suite }} — ${{ matrix.engine }}, SQLAlchemy ${{ matrix.sqlalchemy }}
     # pymssql has no bulk loader, so the shared merge suite can exceed 30 minutes.
     timeout-minutes: ${{ matrix.suite == 'merge' && matrix.engine == 'mssql-pymssql' && 60 || 30 }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # Match the Microsoft ODBC package repository below.
 
     strategy:
       fail-fast: false
