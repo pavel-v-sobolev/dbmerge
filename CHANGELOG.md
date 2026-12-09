@@ -4,8 +4,13 @@ All notable changes to DBMerge. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## [2.9.1] - 2026-12-09
+
 ### Fixed
-- `MartHandler.run_once(rebuild=True)` and `run_once(rebuild_periods=...)` attempt a local rebuild without queuing or consuming a shared request. Retry the explicit call if needed; use `request_rebuild()` to queue a full rebuild for any worker.
+- `MartHandler.run_once(rebuild=True)` and `run_once(rebuild_periods=...)` attempt a local rebuild without setting the shared rebuild flag or consuming a queued request. A busy lease returns `False` without queuing work. Retry the explicit call if needed, or use `request_rebuild()` to queue a full rebuild for any worker.
+
+### CI
+- Pin GitHub Actions runners to Ubuntu 24.04 to keep database system dependencies consistent across the test matrix.
 
 ## [2.9.0] - 2026-12-08
 

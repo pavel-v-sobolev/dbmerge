@@ -54,12 +54,6 @@ Tested and verified with:
 pip install dbmerge
 ```
 
-Optional extras for specific databases:
-
-```bash
-pip install 'dbmerge[oracle]'      # python-oracledb
-pip install 'dbmerge[clickhouse]'  # clickhouse-connect + pyarrow
-```
 
 ## Quick Start Example
 
@@ -89,8 +83,7 @@ with DBMerge(engine=engine, data=data, table_name="Facts",
 ```
 
 This example uses only SQLite and SQLAlchemy: no database server, pandas or
-polars is required. Run `python quick_start.py` from a source checkout after
-installing the project with `pip install -e .`. The first merge creates `Facts`;
+polars is required. The first merge creates `Facts`;
 repeating the same data against a persistent database makes no row changes.
 The default `delete_mode='no'` keeps target rows absent from the input. Do not
 enable deletion for a partial snapshot without a `delete_condition`.

@@ -8,6 +8,7 @@ Version note: `DBMerge` is introduced in 2.6.0. With
 released versions through 2.5.0, use `from dbmerge import dbmerge as DBMerge`.
 Version 2.6.0 retains `dbmerge` as an alias; the logger remains `dbmerge`.
 Version 2.9.0 adds `DBMerge(con=...)` and selective mart rebuilds via `run_once(rebuild_periods=...)`.
+Since 2.9.1, explicit `run_once()` rebuilds no longer queue work. Use `request_rebuild()` to queue a full rebuild.
 
 Supported: PostgreSQL, MySQL/MariaDB, SQLite, MS SQL Server, CockroachDB, DuckDB, ClickHouse, Oracle ([COMPATIBILITY.md](https://github.com/pavel-v-sobolev/dbmerge/blob/main/COMPATIBILITY.md) lists the drivers and versions). Oracle support has limitations — see [ORACLE.md](https://github.com/pavel-v-sobolev/dbmerge/blob/main/ORACLE.md).
 
