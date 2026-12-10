@@ -105,6 +105,8 @@ def test_product_daily_sales_example(caplog):
                      merged_on_field='merged_on') as merge:
             merge.exec()
         loop = handler.loop()
+        assert not loop.run_if_pending()  # Tracked history is not loaded implicitly.
+        request_rebuild(pg, handler.destination, schema=state)
         assert loop.run_if_pending()
         assert read() == [(date(2026, 11, 16), 10, 150), (date(2026, 11, 16), 20, 30),
                           (date(2026, 11, 17), 10, 70)]
@@ -206,6 +208,7 @@ def test_clickhouse_mart_with_postgresql_tracker():
                     return conn.execute(text(sql)).rowcount
             return tracker.exec(write, destination=(source_schema, "orders"))
 
+        assert not loop.run_if_pending()
         source_write(f"INSERT INTO {source_schema}.orders (id, customer_id, amount) "
                      "VALUES (1, 10, 5), (2, 10, 7), (3, 20, 3)")
         assert loop.run_if_pending()

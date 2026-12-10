@@ -129,7 +129,7 @@ if __name__ == '__main__':
     try:
         with MergeTracker(tracking_engine) as tracker:
             mart = ProductDailySalesClickHouse(engine, tracker=tracker)
-            mart.run_once()  # For polling see runner_marts.py; for an explicit rebuild use rebuild=True.
+            mart.run_once()  # Use rebuild=True to load rows that predate the initial watermark.
     finally:
         engine.dispose()
         tracking_engine.dispose()

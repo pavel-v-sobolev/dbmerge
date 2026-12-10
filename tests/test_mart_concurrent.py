@@ -34,8 +34,8 @@ def postgres_engine(request):
     return make_engine(request.param)
 
 
-def test_two_processes_register_and_process_first_change(postgres_engine):
-    """Live DDL/row races and the first-pass lease, not a mocked inspector."""
+def test_two_processes_register_and_initialize_watermark(postgres_engine):
+    """Live DDL/row races and first-pass initialization without backfill."""
     import subprocess
     import tempfile
 
@@ -81,14 +81,14 @@ engine.dispose()
                 results = [process.communicate(timeout=45) for process in processes]
                 for process, (stdout, stderr) in zip(processes, results):
                     assert process.returncode == 0, stderr
-                assert sum('ran=True' in stdout for stdout, _ in results) == 1
+                assert all('ran=False' in stdout for stdout, _ in results)
             finally:
                 for process in processes:
                     if process.poll() is None:
                         process.kill()
                         process.communicate()
         with postgres_engine.connect() as conn:
-            assert conn.scalar(text(f'SELECT count(*) FROM "{schema}".calls')) == 1
+            assert conn.scalar(text(f'SELECT count(*) FROM "{schema}".calls')) == 0
             assert conn.scalar(text(f'SELECT count(*) FROM "{schema}".dbmerge_marts')) == 1
         with MergeTracker(postgres_engine, schema=schema) as tracker:
             assert tracker.watermark('logical_mart', schema='business') is not None
@@ -127,6 +127,7 @@ def concurrent(request, postgres_engine):
         tracker.exec(operation, destination=(schema, 'orders'), scope=scope)
 
     try:
+        assert not change_loop.run_if_pending()
         yield orders, changes, full, change_loop, full_loop, tracker, write
     finally:
         change_loop.close()

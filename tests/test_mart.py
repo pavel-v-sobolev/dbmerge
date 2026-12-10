@@ -3,6 +3,7 @@
 import threading
 import time
 import uuid
+from datetime import datetime
 
 import pytest
 
@@ -19,16 +20,6 @@ def reset_process_stop():
     reset_stop()
     yield
     reset_stop()
-
-
-def test_initial_watermark_matches_tracking_clock_awareness():
-    from datetime import datetime, timedelta, timezone
-    from dbmerge.mart import EPOCH, _initial_watermark
-
-    naive = datetime(2026, 1, 1)
-    aware = naive.replace(tzinfo=timezone(timedelta(hours=3)))
-    assert _initial_watermark(naive) == EPOCH.replace(tzinfo=None) < naive
-    assert _initial_watermark(aware) == EPOCH < aware
 
 
 @pytest.mark.parametrize("dialect_name", ["mssql", "oracle"])
@@ -340,6 +331,7 @@ def test_plain_handler_consumes_explicit_rebuild(engine, tracker, caplog):
 
 def test_close_waits_for_pass_without_releasing_lease_early(engine, tracker):
     destination = (None, f"close_{uuid.uuid4().hex[:8]}")
+    tracker.mark_watermark(destination[1], datetime(2000, 1, 1))
     started, finish, closed = threading.Event(), threading.Event(), threading.Event()
     errors = []
     tracker.exec(lambda: 1, destination="source")
@@ -407,31 +399,56 @@ def _rows(name="a"):
     return [{"id": 1, "name": name}, {"id": 2, "name": name}]
 
 
-def test_first_pass_without_source_journal(engine, tracker, caplog):
-    # The initial data exists, but was loaded outside the journal.
+@pytest.mark.parametrize('tracked', [False, True])
+def test_first_pass_initializes_without_backfill(engine, tracker, caplog, tracked):
     with _dbmerge(engine, table_name='orders', data=_rows(), key=['id']) as merge:
-        merge.exec()
+        tracker.exec_merge(merge) if tracked else merge.exec()
 
     def unexpected(ctx):
-        pytest.fail('A mart without tracked source changes must stay idle')
+        pytest.fail('Initialization must not run callbacks')
 
     destination = f'initial_{uuid.uuid4().hex[:8]}'
     loop = MartLoop(engine, tracker, destination, [(_schema(engine), 'orders')],
                     unexpected, setup=unexpected, rebuild=unexpected)
     try:
+        before = tracker.safe_boundary('orders', schema=_schema(engine) or '')
         with caplog.at_level('INFO', logger='dbmerge'):
             assert not loop.run_if_pending()
+            watermark = tracker.watermark(destination)
+            assert before <= watermark <= tracker.safe_boundary('orders', schema=_schema(engine) or '')
+            assert not loop.run_if_pending()
+        assert tracker.watermark(destination) == watermark
+        assert sum(record.levelname == 'INFO' and 'Run an explicit rebuild' in record.getMessage()
+                   for record in caplog.records) == 1
         assert not any('block started' in message for message in caplog.messages)
-        assert tracker.watermark(destination) is None
+        assert not rebuild_requested(engine, destination, schema=tracker.schema)
     finally:
         loop.close()
 
 
-def test_initial_failure_does_not_publish_watermark(engine, tracker):
+def test_initialization_respects_active_source_write(engine, tracker):
+    seen = []
+    loop = MartLoop(engine, tracker, 'active_source_mart', ['active_source'], seen.append)
+
+    def write():
+        assert not loop.run_if_pending()
+        assert not seen
+        time.sleep(1.1)  # Ensure the finish timestamp is later on second-precision journals.
+        return 1
+
+    try:
+        record, _ = tracker.exec(write, destination='active_source')
+        assert tracker.watermark('active_source_mart') == record.started_at
+        assert loop.run_if_pending()
+        assert len(seen) == 1 and seen[0].watermark == record.started_at
+    finally:
+        loop.close()
+
+
+def test_failed_increment_does_not_advance_initial_watermark(engine, tracker):
     tracker.heartbeat_ttl = 30.0
     destination = f'initial_fail_{uuid.uuid4().hex[:8]}'
     attempts = []
-    tracker.exec(lambda: 1, destination='unready_source')
 
     def process(ctx):
         attempts.append(ctx.full_rebuild)
@@ -440,12 +457,16 @@ def test_initial_failure_does_not_publish_watermark(engine, tracker):
 
     loop = MartLoop(engine, tracker, destination, ['unready_source'], process)
     try:
+        assert not loop.run_if_pending()
+        initial = tracker.watermark(destination)
+        time.sleep(1.1)
+        tracker.exec(lambda: 1, destination='unready_source')
         with pytest.raises(RuntimeError, match='source not ready'):
             loop.run_if_pending()
-        assert tracker.watermark(destination) is None
+        assert tracker.watermark(destination) == initial
         assert loop.run_if_pending()
         assert attempts == [False, False]
-        assert tracker.watermark(destination) is not None
+        assert tracker.watermark(destination) > initial
     finally:
         loop.close()
 
@@ -531,8 +552,6 @@ def test_failed_loop_constructor_closes_only_owned_resources(engine, tracker, mo
 
 
 def test_mart_runs_when_source_changed(engine, tracker, caplog):
-    from dbmerge.mart import EPOCH
-
     seen = []
 
     def process_changes(ctx):
@@ -545,13 +564,16 @@ def test_mart_runs_when_source_changed(engine, tracker, caplog):
     mart = MartLoop(engine, tracker, destination=(_schema(engine), "mart"),
                     sources=[(_schema(engine), "orders")], process_changes=process_changes)
 
+    assert not mart.run_if_pending()
+    initial = tracker.watermark('mart', schema=_schema(engine))
+    time.sleep(1.1)
     with _dbmerge(engine, table_name="orders", data=_rows(), key=["id"]) as merge:
         tracker.exec_merge(merge)
     time.sleep(1.1)
     caplog.set_level('INFO', logger='dbmerge')
     assert mart.run_if_pending() is True
     assert len(seen) == 1 and seen[0].full_rebuild is False
-    assert seen[0].watermark.replace(tzinfo=None) == EPOCH.replace(tzinfo=None)
+    assert seen[0].watermark == initial
 
     assert mart.run_if_pending() is False          # nothing new since
     assert len(seen) == 1
@@ -574,6 +596,7 @@ def test_mart_lease_exclusivity(engine, tracker):
     lease1 = Lease(engine, tracker.table, "owner1")
     lease2 = Lease(engine, tracker.table, "owner2")
     ran = []
+    tracker.mark_watermark('mart', datetime(2000, 1, 1), schema=_schema(engine))
 
     with _dbmerge(engine, table_name="orders", data=_rows(), key=["id"]) as merge:
         tracker.exec_merge(merge)
@@ -910,6 +933,9 @@ def test_handler_constructor_no_lease(engine, tracker):
         assert not hasattr(handler, 'scope')
         assert not hasattr(loop, 'scope')
         assert loop._lease is None
+        assert not loop.run_if_pending()
+        if engine.dialect.name in ('sqlite', 'mysql', 'mariadb', 'oracle'):
+            time.sleep(1.1)
         tracker.exec(lambda: 1, destination='source_without_lease', scope='changes')
         if engine.dialect.name in ('sqlite', 'mysql', 'mariadb', 'oracle'):
             time.sleep(1.1)
@@ -1024,6 +1050,8 @@ def test_busy_merge_does_not_advance_mart_progress(engine, tracker, caplog):
     from dbmerge import LeaseOptions
     from dbmerge.tracking import _lease_name
     source = 'busy_source'
+    initial = datetime(2000, 1, 1)
+    tracker.mark_watermark('busy_mart', initial)
     tracker.exec(lambda: 1, destination=source)
     lease = tracker._get_lease()
     name = _lease_name(_schema(engine) or '', 'orders', 'changes')
@@ -1039,10 +1067,10 @@ def test_busy_merge_does_not_advance_mart_progress(engine, tracker, caplog):
             assert not loop.run_if_pending()
         assert any(record.levelname == 'INFO' and record.getMessage().startswith(
             'Mart busy_mart:changes: pass skipped because a required lease is busy') for record in caplog.records)
-        assert tracker.watermark('busy_mart') is None
+        assert tracker.watermark('busy_mart').replace(tzinfo=None) == initial
         lease.release(name)
         assert loop.run_if_pending()
-        assert tracker.watermark('busy_mart') is not None
+        assert tracker.watermark('busy_mart').replace(tzinfo=None) > initial
     finally:
         loop.close()
         lease.release(name)
@@ -1050,6 +1078,7 @@ def test_busy_merge_does_not_advance_mart_progress(engine, tracker, caplog):
 
 @pytest.mark.parametrize('explicit_none', [False, True])
 def test_mart_borrows_explicit_handle_without_releasing_it(engine, tracker, explicit_none):
+    tracker.mark_watermark('borrowed_mart', datetime(2000, 1, 1))
     tracker.exec(lambda: 1, destination='borrowed_source')
     lease = tracker._get_lease()
     lease.ensure('external_pass')
@@ -1071,6 +1100,8 @@ def test_mart_borrows_explicit_handle_without_releasing_it(engine, tracker, expl
 def test_borrowed_mart_handle_loss_keeps_progress_and_successor(engine, tracker):
     from dbmerge import LeaseLost
 
+    initial = datetime(2000, 1, 1)
+    tracker.mark_watermark('borrowed_lost_mart', initial)
     tracker.exec(lambda: 1, destination='borrowed_source')
     lease = tracker._get_lease()
     name = 'borrowed_lost_pass'
@@ -1088,7 +1119,7 @@ def test_borrowed_mart_handle_loss_keeps_progress_and_successor(engine, tracker)
     try:
         with pytest.raises(LeaseLost):
             loop.run_if_pending()
-        assert tracker.watermark('borrowed_lost_mart') is None
+        assert tracker.watermark('borrowed_lost_mart').replace(tzinfo=None) == initial
     finally:
         loop.close()
     lease.handle(name).check()  # Closing the borrower must not release the successor.
@@ -1294,7 +1325,7 @@ def test_handler_rebuild_periods_retry_is_local_and_restarts_from_first_block(en
     with pytest.raises(RuntimeError, match='interrupted'):
         mart.run_once(rebuild_periods=iter(periods))
     assert not rebuild_requested(engine, mart.destination, schema=tracker.schema)
-    assert not mart.run_once()
+    assert tracker.watermark('period_mart') is None
     assert mart.run_once(rebuild_periods=periods)
     assert seen == [(f'{begin.isoformat()}..{end.isoformat()}', begin, end)
                     for begin, end in (periods[0], *periods)]
@@ -1385,6 +1416,7 @@ def test_handler_local_rebuild_busy_lease_does_not_change_queue(engine, tracker,
 
 
 def test_busy_setup_lease_is_logged(engine, tracker, caplog):
+    tracker.mark_watermark('busy_setup_mart', datetime(2000, 1, 1))
     tracker.exec(lambda: 1, destination='busy_setup_source')
 
     def unexpected(ctx):
@@ -1484,6 +1516,7 @@ def test_handler_single_pass_cleanup(engine, tracker, outcome):
 def test_handler_min_interval_throttles(engine, tracker):
     h = RecordingHandler(engine, tracker=tracker)
     h.min_interval = 10.0
+    tracker.mark_watermark('mart', datetime(2000, 1, 1), schema=_schema(engine))
     mart = h.loop()
 
     with _dbmerge(engine, table_name="orders", data=_rows(), key=["id"]) as merge:
@@ -1507,6 +1540,7 @@ def test_process_changes_api_has_no_handle_alias(engine, tracker):
     assert "process_changes" in signature(MartLoop).parameters
     assert "handle" not in signature(MartLoop).parameters
     assert not hasattr(MartHandler, "handle")
+    tracker.mark_watermark('renamed', datetime(2000, 1, 1))
     calls = []
     loop = MartLoop(engine, tracker, destination="renamed", sources=["source"],
                     process_changes=calls.append)

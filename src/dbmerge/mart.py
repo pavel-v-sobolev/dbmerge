@@ -7,14 +7,14 @@ machinery and leaves only the calculation to a ``process_changes`` callable:
 * it claims the destination through a lease to coordinate competing processes;
 * it reads its watermark (the boundary of its last successful run) and the safe upper boundary of
   its sources;
-* it runs ``process_changes`` when sources changed since the watermark, or since EPOCH
-  if there is no saved watermark;
+* it initializes a missing incremental watermark at the sources' safe boundary without backfilling;
+* it runs ``process_changes`` when sources changed since the saved watermark;
 * it rebuilds only on an explicit request.
 
 The decision is made from durable last-change timestamps, not from an ephemeral signal.
 A later no-op does not erase an earlier change. ``process_changes`` must be
-idempotent — it may run again. The loop saves progress only after the whole handler succeeds,
-with a lease check in the progress transaction.
+idempotent — it may run again. After initialization, the loop saves progress only after the
+whole handler succeeds, with a lease check in the progress transaction.
 
 ``MartHandler.run_forever`` wraps a handler into a ``MartLoop`` with a lease and runs it
 until :func:`request_stop` is called. ``run_once(rebuild=True)`` attempts a local full rebuild.
@@ -44,7 +44,7 @@ from .lease import (Lease, LeaseHandle, LeaseBusy, MART_LEASE_PREFIX, _mart_leas
 from .tracking import MergeTracker
 from ._validation import validate_interval
 
-# The first run reads from the beginning of time rather than from a missing watermark.
+# An explicit rebuild can still start from the beginning if no watermark is saved.
 EPOCH = datetime(1900, 1, 1, tzinfo=timezone.utc)
 
 # Per-mart state: a pending rebuild request and the consumer watermark.
@@ -72,11 +72,6 @@ def _decode_rebuild_periods(value: str | None) -> tuple[RebuildPeriod, ...] | No
         return None
     return tuple(tuple(datetime.fromisoformat(item) if 'T' in item else date.fromisoformat(item)
                        for item in pair) for pair in json.loads(value))
-
-
-def _initial_watermark(boundary: datetime) -> datetime:
-    # Naive database timestamps (e.g. SQLite) cannot be compared to UTC-aware EPOCH.
-    return EPOCH if boundary.utcoffset() is not None else EPOCH.replace(tzinfo=None)
 
 
 def _marts_table(metadata: MetaData, schema_name: str | None) -> Table:
@@ -202,7 +197,7 @@ class MartContext:
     tracker: MergeTracker
     destination: tuple[str | None, str]          # logical destination identity, not necessarily a table
     sources: frozenset[tuple[str | None, str]]    # (schema, table) of each source
-    watermark: datetime        # where to read changes from (EPOCH on the first run)
+    watermark: datetime        # saved lower boundary, or EPOCH for a rebuild without one
     next_watermark: datetime   # the watermark to record on success (the sources' safe upper boundary)
     full_rebuild: bool         # requested rebuild
     lease_handle: LeaseHandle | None = None
@@ -421,13 +416,12 @@ class MartLoop:
 
         stored_watermark = state.watermark
         next_watermark = self._safe_boundary()
-        watermark = stored_watermark if stored_watermark is not None else (
-            EPOCH if full_rebuild else _initial_watermark(next_watermark))
-        if not full_rebuild:
-            if next_watermark <= watermark:
+        initialize = stored_watermark is None and not full_rebuild
+        if not full_rebuild and stored_watermark is not None:
+            if next_watermark <= stored_watermark:
                 # A merge that started before our watermark is still running: nothing is settled yet.
                 return False
-            if not self._sources_changed(watermark):
+            if not self._sources_changed(stored_watermark):
                 return False
 
         self.name = self._lease_prefix + (":rebuild" if full_rebuild else ":changes")
@@ -438,10 +432,18 @@ class MartLoop:
         if self._read_rebuild_state() != state:
             return False
 
+        if initialize:
+            if self._commit_watermark(next_watermark, initialize=True):
+                _ensure_logger_handler()
+                logger.info("Mart %s: initialized watermark at %s without loading historical data. "
+                            "Run an explicit rebuild to load historical data.", self.name, next_watermark)
+            return False
+
         context = MartContext(
             engine=self.engine, tracker=self.tracker,
             destination=self.destination, sources=self.sources,
-            watermark=watermark, next_watermark=next_watermark, full_rebuild=full_rebuild,
+            watermark=stored_watermark if stored_watermark is not None else EPOCH,
+            next_watermark=next_watermark, full_rebuild=full_rebuild,
             lease_handle=self._current_handle(),
             rebuild_periods=(rebuild_periods if rebuild else
                              _decode_rebuild_periods(state.requested_rebuild_periods) if full_rebuild else None),
@@ -595,15 +597,16 @@ class MartLoop:
         self._process_changes(context)
         self._commit_watermark(context.next_watermark)
 
-    def _commit_watermark(self, value):
+    def _commit_watermark(self, value, *, initialize=False):
         table = self._get_marts_table()
 
         def commit():
             with self.tracker.engine.begin() as conn:
                 self._guard_progress(conn)
-                _advance_watermark(conn, table, self._mart_schema, self._mart_name, value)
+                return _advance_watermark(conn, table, self._mart_schema, self._mart_name, value,
+                                          initialize=initialize)
 
-        _retry_lease_deadlock(self.tracker.engine, commit)
+        return _retry_lease_deadlock(self.tracker.engine, commit)
 
     def _current_handle(self):
         if self.lease_handle is not None:
@@ -767,6 +770,8 @@ class MartHandler:
                  rebuild_periods: Iterable[RebuildPeriod] | None = None) -> bool:
         """Run one pending pass or attempt a rebuild in this call only.
 
+        A normal pass without a saved watermark initializes it at the safe boundary
+        and returns False without calling the handler. Rebuild explicitly to load history.
         A rebuild runs all blocks from the beginning.
         Passing half-open rebuild_periods implies rebuild and exposes the periods
         as ctx.rebuild_periods. A scoped rebuild does not publish a global watermark.
@@ -865,11 +870,12 @@ def _ensure_state_row(engine, table, destination_schema, table_name):
                 raise
 
 
-def _advance_watermark(conn, table, destination_schema, table_name, value):
+def _advance_watermark(conn, table, destination_schema, table_name, value, *, initialize=False):
     watermark = table.c.watermark
     stamp = literal(value, type_=watermark.type)
     if conn.dialect.name == "cockroachdb":
         stamp = cast(stamp, watermark.type)
-    conn.execute(update(table).where(_marts_row_where(table, destination_schema, table_name),
-                                     or_(watermark.is_(None), watermark < stamp))
-                 .values(watermark=stamp))
+    condition = watermark.is_(None) if initialize else or_(watermark.is_(None), watermark < stamp)
+    result = conn.execute(update(table).where(_marts_row_where(table, destination_schema, table_name),
+                                             condition).values(watermark=stamp))
+    return result.rowcount > 0

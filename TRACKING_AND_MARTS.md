@@ -75,10 +75,16 @@ first working pass; make it safe to run again in a new loop.
 
 | Call | What it does |
 |---|---|
-| `mart.run_once()` | Processes pending work only. Without a saved watermark, the first incremental pass starts at `EPOCH` **if a source change was tracked**. A missing watermark alone does not trigger a rebuild. |
-| `mart.run_once(rebuild=True)` | Attempts a full rebuild in this call only. Use it to load existing sources that were populated without tracking. |
+| `mart.run_once()` | Processes pending work. If there is no saved watermark or rebuild request, it records the initial watermark without calling the handler and returns `False`. |
+| `mart.run_once(rebuild=True)` | Attempts a full rebuild in this call only. Use it to load historical data. |
 | `mart.run_once(rebuild_periods=[(begin, end_exclusive)])` | Attempts a [selective rebuild](#rebuild-all-data-or-selected-periods) in this call only, without advancing the global watermark. |
 | `mart.run_forever(poll_interval=2.0)` | Polls for changes and rebuild requests until stopped. |
+
+**New marts do not backfill automatically.** The first ordinary pass saves the
+journal database's current time, capped by the earliest active tracked source
+write, and logs an INFO message. Subsequent passes process changes after that
+watermark. To load historical data, tracked or not, run `mart.run_once(rebuild=True)`
+or queue a full rebuild. An existing watermark is not reset.
 
 `run_once()` returns `False` if no pass was needed or it was skipped because of
 lease contention. `True` means the pass ran, not necessarily that a rebuild
@@ -160,8 +166,9 @@ From a checkout, edit the connection settings and use a disposable database.
 | [Rebuild script](examples/rebuild_mart.py) | Attempt a one-off full rebuild without queuing it. |
 | [Continuous runner](examples/runner_marts.py) | Poll and stop workers on `SIGINT` or `SIGTERM`. |
 
-Run the seed script before the one-pass PostgreSQL example; use the same source
-and journal settings. Both marts pass a `SELECT` to `DBMerge(source_query=...)`;
+Use the same source and journal settings throughout. To load demo rows seeded
+before the first mart pass, run an explicit full rebuild (use `rebuild_mart.py`
+for the PostgreSQL mart). Both marts pass a `SELECT` to `DBMerge(source_query=...)`;
 no views need to be created. Sources must exist before a pass runs. The lower-level
 `MartLoop(..., process_changes=...)` accepts a plain callback; `run_if_pending()`
 runs one pass and `enabled = False` pauses work without clearing progress.

@@ -4,6 +4,9 @@ All notable changes to DBMerge. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+### Changed
+- The first ordinary mart pass saves the current journal time (capped by any active tracked source write) as its initial watermark and logs an INFO message without running the handler. Load historical data with an explicit rebuild.
+
 ## [2.9.1] - 2026-12-09
 
 ### Fixed
