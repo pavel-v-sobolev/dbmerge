@@ -99,6 +99,10 @@ enable deletion for a partial snapshot without a `delete_condition`.
 | Load PostgreSQL data directly into ClickHouse | [PostgreSQL to ClickHouse](https://github.com/pavel-v-sobolev/dbmerge/blob/main/POSTGRESQL_TO_CLICKHOUSE.md) |
 | Track writes, refresh derived tables, or coordinate workers (**beta**) | [Tracking, marts and leases](https://github.com/pavel-v-sobolev/dbmerge/blob/main/TRACKING_AND_MARTS.md) |
 
+Since 2.9.2, new marts start incremental tracking at the journal's safe
+boundary without loading historical data. Use `mart.run_once(rebuild=True)`
+to backfill explicitly.
+
 ## Key Features
 
 - **Portable API:** The same merge workflow runs across supported backends. Column types, transaction guarantees and native loaders vary by database.

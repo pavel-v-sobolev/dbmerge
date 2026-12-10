@@ -4,8 +4,10 @@ All notable changes to DBMerge. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## [2.9.2] - 2026-12-10
+
 ### Changed
-- The first ordinary mart pass saves the current journal time (capped by any active tracked source write) as its initial watermark and logs an INFO message without running the handler. Load historical data with an explicit rebuild.
+- A mart without a saved watermark no longer processes historical source changes on its first ordinary pass. It saves the current journal time, capped by the start of the earliest active tracked source write, and logs an INFO message without running the handler. Load historical data with `mart.run_once(rebuild=True)` or queue a full rebuild with `request_rebuild()`. Existing watermarks are not reset.
 
 ## [2.9.1] - 2026-12-09
 
