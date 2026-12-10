@@ -3,7 +3,7 @@
 import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -415,7 +415,10 @@ def test_first_pass_initializes_without_backfill(engine, tracker, caplog, tracke
         with caplog.at_level('INFO', logger='dbmerge'):
             assert not loop.run_if_pending()
             watermark = tracker.watermark(destination)
-            assert before <= watermark <= tracker.safe_boundary('orders', schema=_schema(engine) or '')
+            after = tracker.safe_boundary('orders', schema=_schema(engine) or '')
+            # Some journals store timestamps with less precision than the database clock.
+            precision = timedelta(seconds=1)
+            assert before - precision < watermark < after + precision
             assert not loop.run_if_pending()
         assert tracker.watermark(destination) == watermark
         assert sum(record.levelname == 'INFO' and 'Run an explicit rebuild' in record.getMessage()
@@ -431,16 +434,17 @@ def test_initialization_respects_active_source_write(engine, tracker):
     loop = MartLoop(engine, tracker, 'active_source_mart', ['active_source'], seen.append)
 
     def write():
+        time.sleep(2.1)  # Distinguish the write's start from now even after rounding to seconds.
         assert not loop.run_if_pending()
         assert not seen
-        time.sleep(1.1)  # Ensure the finish timestamp is later on second-precision journals.
         return 1
 
     try:
         record, _ = tracker.exec(write, destination='active_source')
-        assert tracker.watermark('active_source_mart') == record.started_at
+        initial = tracker.watermark('active_source_mart')
+        assert abs(initial - record.started_at) < timedelta(seconds=1)
         assert loop.run_if_pending()
-        assert len(seen) == 1 and seen[0].watermark == record.started_at
+        assert len(seen) == 1 and seen[0].watermark == initial
     finally:
         loop.close()
 
