@@ -505,16 +505,16 @@ The staging table on ClickHouse has no primary key, so duplicate keys in the sou
 
 ---
 
-## Data Loss Risks
+## Before You Run a Merge
 
 Review these three behaviors before running a merge against an existing dataset: deletion scope, inferred schema, and transaction boundaries.
 
-### 1. The source is treated as a complete snapshot
+### 1. Choose the deletion scope
 
 The default `delete_mode='no'` keeps missing rows. With `'delete'` or `'mark'` and no `delete_condition`, every target row whose key is absent from the source is deleted or flagged:
 
-- An **empty** source with `delete_mode='delete'` wipes the entire table.
-- A source covering only part of the table (one shop, one month, one partition) removes everything else.
+- An accepted **empty** source deletes or marks every target row.
+- A source covering only part of the table (one shop, one month, one partition) also deletes or marks target rows outside that slice.
 
 For a complete snapshot of one slice, scope the deletion to that slice. For a batch of changes that does not contain every row in its slice, leave deletion disabled:
 
@@ -544,7 +544,7 @@ The source is valid here; only the target is at fault, and no error is raised. P
 SELECT id, COUNT(*) FROM your_table GROUP BY id HAVING COUNT(*) > 1;
 ```
 
-### 2. Automatic schema creation infers types from a sample of your data
+### 2. Review inferred column types
 
 When DBMerge adds a table or column, SQL sources can provide types and Python inputs can supply types through their schema or sampled values. Inference from values cannot reliably recover the intended schema:
 
@@ -568,11 +568,11 @@ with DBMerge(engine=engine, data=data, table_name="Facts", key=['id'],
 
 Automatic DDL is a convenience for development and ad-hoc loads. For production, manage the schema with your own migrations and run with `can_create_table=False, can_create_columns=False` or revoke DDL privileges from your merge user.
 
-### 3. Per-step commits mean the merge is not atomic
+### 3. Choose when changes are committed
 
 When DBMerge manages the transaction, `exec()` defaults to `commit_all_steps=True`, which commits after **each** phase: staging load, update, insert, delete/mark. This keeps transactions, locks and WAL/undo small on large datasets, and it is a deliberate trade-off.
 
-It covers the data and nothing else. Every schema change is committed as it happens, whichever value you pass: the target table, any column added to it, and the staging table are already permanent by the time the first row is written. `commit_all_steps=False` therefore makes the *rows* all-or-nothing, not the schema.
+This setting controls data commits only. When DBMerge manages the transaction, creating or altering the target and creating or dropping the staging table are separate from the data transaction. With `commit_all_steps=False`, the data changes commit together on a transactional backend, but schema changes do not roll back with them.
 
 The order is update → insert → delete. If a phase fails, DBMerge attempts to roll back uncommitted work, but earlier commits remain. Inspect the target and retry only when the source and merge options are safe to replay.
 
@@ -588,7 +588,7 @@ A failure before the data commit rolls back the transactional data changes, not 
 ### Checklist before a production merge
 
 1. The key columns have a primary key or unique index in the target table.
-2. `delete_mode` matches whether your source is a complete snapshot; if it is partial, `delete_condition` is set.
+2. Deletion or marking is enabled only for a complete snapshot of the target or of a slice scoped by `delete_condition`. For a batch of changes, keep `delete_mode='no'`.
 3. `data_types` is explicit for every decimal, float, datetime and string column — or the schema is pre-created with `can_create_table=False` and `can_create_columns=False`.
 4. `commit_all_steps` is chosen deliberately for the size of the dataset — remembering that it never covers schema changes.
 5. The merge is safe to re-run, so a partial failure can be resolved by repeating it.

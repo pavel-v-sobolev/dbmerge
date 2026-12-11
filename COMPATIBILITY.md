@@ -1,6 +1,87 @@
 # DBMerge Compatibility
 
-This matrix summarizes tested database and driver combinations, staging loaders and storage differences. A ✅ means the combination passed its applicable merge tests; it does not mean all database-specific types and features are portable.
+Start with the notes for your database, then check the [tested driver matrix](#databases-and-drivers) and [staging loaders](#bulk-staging-load).
+
+## Database-Specific Notes & Limitations
+
+### PostgreSQL
+
+- Staging uses a session-local `TEMPORARY` table. Other connections cannot see it, and PostgreSQL drops it when the session ends. DBMerge ignores `temp_schema`.
+- Use `JSONB` rather than `JSON` for data that DBMerge needs to compare. PostgreSQL does not provide an equality operator for `JSON`.
+
+**Driver notes**
+
+- **psycopg2, psycopg 3 and pg8000** use `COPY FROM STDIN` where possible. In a `timestamp` column without time zone, psycopg2 and psycopg 3 convert an aware `datetime` to the session `TimeZone`, while pg8000 converts it to UTC. For example, with `TimeZone='Europe/Moscow'`, `2025-06-01 12:00:00+00:00` is stored as `15:00:00` by psycopg2 and psycopg 3, and as `12:00:00` by pg8000. Bulk loading follows the driver's behavior. `timestamptz` (`DateTime(timezone=True)`) preserves the instant with all three.
+- With these drivers, a float in an unconstrained `NUMERIC` column may be stored with a different scale by `COPY` and a regular `INSERT` (`1.0` versus `1`). The values compare equal, so a subsequent merge does not update the row.
+- **pg8000 1.31.5** does not connect with scramp 1.5.0 (`AttributeError: module 'scramp' has no attribute 'make_channel_binding'`). Use pg8000 1.31.6, which fixes it, or pin `scramp<1.5` if you must stay on pg8000 1.31.5.
+
+### CockroachDB
+
+- Staging uses a regular table. `exec(commit_all_steps=False)` groups the data writes into one transaction, not the DDL. In a single-node benchmark of 200,000 inserted rows, this took about 6 s versus 16 s with step commits; the update phase showed no difference.
+- Under the default `SERIALIZABLE` isolation level, a merge can encounter a retryable serialization error (`SQLSTATE 40001`). When DBMerge owns the connection, it retries the whole merge up to five times with a fresh connection and staging table. Earlier commits remain in place when step commits are enabled. The tests also exercise `READ COMMITTED`.
+- `COPY` does not enforce column limits in the same way as `INSERT`: a value can be truncated to `VARCHAR(n)` or `CHAR(n)`, and `DECIMAL(p,s)` values can retain extra digits or exceed the declared precision. This was checked on CockroachDB 24.3 and 26.3. If you rely on the validation or rounding of regular inserts, use `exec(bulk_load=False)`.
+
+**Driver notes.** Use the `sqlalchemy-cockroachdb` dialect with psycopg2 or psycopg 3 over the PostgreSQL wire protocol. See the [driver matrix](#databases-and-drivers) for the dialect versions tested with each SQLAlchemy version.
+
+### MySQL
+
+- Staging uses a regular table. MySQL cannot refer to a temporary table twice in one statement (`Can't reopen table`), which can happen when `update_condition` or `insert_condition` refers to `merge.temp_table`. A regular staging table can be left behind if the process is killed; see [The Staging Table](DOCUMENTATION.md#the-staging-table).
+
+#### Behavior shared by MySQL and MariaDB
+
+- `schema` is required and is the target database name. `temp_schema` defaults to `schema`. Set `source_schema` to the source database name when using `source_table_name`.
+- Change detection uses the column's collation. A case-insensitive collation can treat `'test'` and `'Test'` as equal, and some collations also ignore trailing spaces (`'test'` versus `'test '`). Choose a collation that distinguishes the differences you need to detect.
+- Give string columns of a new merge key an explicit length, for example `data_types={'code': String(100)}`. InnoDB's index-length limit is measured in bytes and shared by all columns in the key (3072 bytes with a 16 KiB page and `DYNAMIC` or `COMPRESSED` row format). Non-key strings without a specified length become `LONGTEXT`.
+- Datetime columns do not preserve per-value UTC offsets. To preserve the instant, normalize aware values to UTC before merging; store the original offset separately if you need it.
+- `BOOLEAN` is stored as `TINYINT(1)`. Raw SQL may return `0` or `1` for `delete_mark_field`, depending on the driver and result typing.
+
+**Driver notes.** The tested drivers are PyMySQL, mysql-connector-python and mysqlclient. DBMerge uses regular inserts rather than a specialized staging loader for these drivers.
+
+### MariaDB
+
+- Staging uses a session-local `TEMPORARY` table. The [MySQL and MariaDB shared notes](#behavior-shared-by-mysql-and-mariadb) cover schemas, collation, strings, timestamps and booleans.
+- With SQLAlchemy 2.1, `Uuid` creates a native `UUID` column; with 2.0 it creates `CHAR(32)`. MariaDB's native type rejects nonstandard UUIDs such as `87654321-4321-8765-4321-876543218765`; values from `uuid.uuid4()` work.
+
+**Driver notes.** MariaDB Connector/Python is tested. DBMerge uses regular inserts for staging.
+
+### MS SQL Server
+
+- Staging uses a regular table. A `datetimeoffset` column preserves the offset of each value, unlike a timezone-naive `datetime` or `datetime2` column.
+
+**Driver notes**
+
+- **pyodbc** uses `fast_executemany`. DBMerge sends aware values for `datetimeoffset` as text including their offsets, because binding them directly on that path can use the client's offset instead. If `fast_executemany` fails, DBMerge rolls back the chunk to a savepoint and retries with regular inserts. On Python 3.15, pyodbc 5.3.0 has to be built from source, which requires a C++ compiler and the unixODBC headers (`unixodbc-dev` on Debian and Ubuntu).
+- **mssql-python** uses bulk copy with SQLAlchemy 2.1 or later. Bulk copy runs on a second connection. With `con=` set to an open `Connection`, DBMerge uses regular inserts on that connection instead. A chunk also falls back to regular inserts if bulk copy fails or if it contains a non-UTC `datetimeoffset` value: Arrow normalizes the offset to UTC, and the tuple path can shift the wall-clock time.
+- **pymssql** uses regular inserts and truncates microseconds to milliseconds (`12:00:00.123456` becomes `12:00:00.123`). DBMerge does not use this driver's `bulk_copy`: it rejects `date` values, drops offsets from aware `datetime` values and stores an empty string as `NULL`.
+
+### SQLite
+
+- DBMerge ignores `schema`, `source_schema` and `temp_schema` on SQLite, logging a warning for each setting supplied. Staging uses a session-local temporary table.
+
+**Driver notes.** The standard-library `sqlite3` driver is tested. DBMerge uses regular inserts for staging.
+
+### DuckDB
+
+- Use a database file if you need other connections to see the merge results. An unnamed in-memory database is local to the physical connection that opened it.
+- Staging uses a temporary table in DuckDB's `temp` catalog; DBMerge ignores `temp_schema`.
+
+**Driver notes.** With `duckdb_engine`, DBMerge reads types from DuckDB's own catalog because SQLAlchemy reflection fails under 2.1 ([duckdb#27168](https://github.com/duckdb/duckdb/issues/27168)) and misreads some types under 2.0. Staging uses Arrow when available and falls back to regular inserts if Arrow cannot represent a chunk (for example, because a column contains mixed types).
+
+### ClickHouse
+
+- Use a `ReplacingMergeTree` whose `ORDER BY` matches the merge key. An update writes a new version of the row; read with `FINAL` when you need the current version. See the [ClickHouse guide](CLICKHOUSE.md).
+- Built-in merge operations require ClickHouse 23.8 or later. User-supplied SQL can require a newer server; see [ClickHouse conditions](DOCUMENTATION.md#how-the-merge-runs).
+- `source_table_name` can name a table in a PostgreSQL or MySQL database attached to ClickHouse. CI covers PostgreSQL 16 and 18 with ClickHouse 23.8 and newer; MySQL 8.4 was checked manually.
+
+**Driver notes.** Use `clickhouse-connect` (`pip install dbmerge[clickhouse]`), either with a `clickhousedb://` engine or directly as a client. Python data loads in bulk via Arrow when available, or through the driver's native protocol when pyarrow is missing or staging contains a `Point`. `bulk_load` has no effect; SQL sources use `INSERT … SELECT` regardless of `bulk_load` or `chunk_size`. DBMerge rejects `clickhouse-sqlalchemy` engines (`clickhouse://`, `clickhouse+native://`): they do not retain the session-local staging table across statements.
+
+### Oracle
+
+- Staging uses a `GLOBAL TEMPORARY` table. Rows are session-local, but the table definition can remain if the process exits before cleanup.
+- Inferred non-key strings become `CLOB`, datetimes become `TIMESTAMP`, and floats become `BINARY_DOUBLE`. Give string keys an explicit `String(length)`.
+- Oracle schemas are users and must already exist; DBMerge does not create them. See [Oracle support](ORACLE.md) for cross-schema privileges and JSON, LOB and other type limitations.
+
+**Driver notes.** Install `python-oracledb` with `pip install dbmerge[oracle]`. Thin mode was tested against Oracle XE 21c. The specialized staging loader calls `cursor.executemany` directly (array DML). If the driver rejects a chunk, for example with `DPY-3013` for mixed Python types, DBMerge rolls back to a savepoint and retries with regular inserts.
 
 ---
 
@@ -25,17 +106,13 @@ This matrix summarizes tested database and driver combinations, staging loaders 
 | ClickHouse | clickhouse-connect | `clickhousedb://`, or a client | ✅ | ✅ | Arrow | 1M rows: 20 s → 1.3 s |
 | Oracle XE 21c | python-oracledb (Thin) | `oracle+oracledb://` | ⚠️ ⁴ | ⚠️ ⁴ | executemany (array DML) | 200k rows: 0.76 s → 0.33 s |
 
-✅ tested  ·  ⚠️ tested with the limitation in the note  ·  — unavailable or no specialized loader/measurement, depending on the column
+✅ tested  ·  ⚠️ tested with the limitation in the note  ·  — unavailable or no specialized loader/measurement, depending on the column. A tested combination does not imply that every database-specific type or feature is portable.
 
 1. SQLAlchemy has the `mssql+mssqlpython` dialect only from 2.1 on.
-2. pymssql truncates microseconds to milliseconds, on every path: a `datetime` of `12:00:00.123456` is stored as `12:00:00.123`. Everything else works. It has no bulk load in DBMerge either — see [MS SQL Server](#ms-sql-server). For SQL Server, prefer pyodbc or mssql-python.
+2. pymssql truncates microseconds to milliseconds and has no specialized staging loader. Prefer pyodbc or mssql-python for fast staging; see [MS SQL Server](#ms-sql-server).
 3. sqlalchemy-cockroachdb 2.0.4 declares `SQLAlchemy<2.1`, so with SQLAlchemy 2.1 it has to be 2.0.3, the last release without that limit. The tests ran with 2.0.3 on SQLAlchemy 2.1 and with 2.0.4 on SQLAlchemy 2.0.
 
 4. Oracle XE 21.3 runs the shared merge suite on SQLAlchemy 2.0 and 2.1. The native-JSON scenario is skipped; loader parity uses explicit JSON text. Additional Oracle tests cover LOBs, transaction cleanup and the array-DML loader. See [Oracle support](ORACLE.md) for limitations and test setup.
-
-**Not supported:**
-
-- **ClickHouse through clickhouse-sqlalchemy** (`clickhouse://`, `clickhouse+native://`). Its driver opens a new session for every statement, so a temporary staging table does not survive between them. DBMerge refuses such an engine with `IncorrectParameter`; use clickhouse-connect.
 
 **Versions in the tests:** PostgreSQL 18, CockroachDB 24.3, MariaDB 10.11, MySQL 8.4, SQL Server 2022, SQLite 3.50, DuckDB 1.5 and 2.0, ClickHouse 23.8, 24.8 and 26.10; Python 3.14 and 3.15 with pandas 3, polars and pyarrow, and Python 3.10 and 3.12 without pyarrow (SQLite, DuckDB, PostgreSQL). The oldest ClickHouse DBMerge accepts is 23.8. SQLAlchemy 2.1 needs Python 3.11 or newer.
 
@@ -72,7 +149,7 @@ The last column reports sample staging-load timings, not whole-merge timings. Ro
 
 In these cases DBMerge logs a warning once per process: install pyarrow to load faster. mssql-python without pyarrow sends the bulk copy as tuples, with no warning.
 
-**ClickHouse always loads in bulk**; `bulk_load` has no effect there. Python input with a `Point` column uses the native loader even with pyarrow installed. SQL sources use `INSERT … SELECT` regardless of `bulk_load` or `chunk_size`.
+**ClickHouse always loads in bulk**; see [ClickHouse driver notes](#clickhouse) for the choice of loader.
 
 ### Special characters in identifiers
 
@@ -85,60 +162,6 @@ The database still decides which names are valid. For example, PostgreSQL normal
 Some data goes row by row even with `bulk_load=True`, so that what is stored does not change:
 
 - PostgreSQL and CockroachDB: a staging table with an `ARRAY` or `Interval` column; a chunk the CSV can not carry as the driver would send it (a column of mixed types, an integer beyond 64 bits); a timestamp column without time zone when the session `TimeZone` is unknown to Python.
-- mssql-python: a chunk with a `datetimeoffset` value whose offset is not UTC — see [MS SQL Server](#ms-sql-server) — and a chunk the bulk copy fails on. Bulk copy runs on a second connection. With `con=` set to an open `Connection` rather than an `Engine`, DBMerge skips bulk copy and loads all staging rows on that connection instead.
-- pyodbc: a chunk `fast_executemany` fails on. It is rolled back to a savepoint first, so the row by row `INSERT` reports the real error rather than the primary key of the staging table.
-- DuckDB: a chunk Arrow can not put in a table (a column of mixed types).
-- Oracle: a chunk the array DML refuses — a column with values of different Python types, which python-oracledb Thin mode checks before it sends anything (DPY-3013), or any other value the column rejects. The chunk is rolled back to a savepoint and inserted row by row, which reports the same error the row by row path reports.
+- See the driver notes for [MS SQL Server](#ms-sql-server), [DuckDB](#duckdb) and [Oracle](#oracle) for the fallbacks on those databases.
 
 **Chunk size.** `chunk_size` is the number of rows per insert. It defaults to 10,000; to 100,000 for the bulk copy of mssql-python, where every chunk opens a connection of its own (a million rows load in 5.4s in chunks of 10,000, in 1.5s in chunks of 100,000); and to 1,000,000 on ClickHouse, where every insert creates a new part of the table.
-
----
-
-## Differences Between Databases and Drivers
-
-### PostgreSQL
-
-**pg8000 and scramp 1.5.0.** pg8000 1.31.5 does not connect with scramp 1.5.0, released on 2026-10-25: `AttributeError: module 'scramp' has no attribute 'make_channel_binding'`. pg8000 1.31.6 fixes it; with 1.31.5, install `scramp<1.5`.
-
-**A timezone-aware `datetime` in a `timestamp` column without time zone** is stored differently by different drivers. psycopg2 and psycopg 3 convert it to the session `TimeZone`, pg8000 converts it to UTC. With the session in `Europe/Moscow`:
-
-```
-value sent:   2025-06-01 12:00:00+00:00
-psycopg2:     2025-06-01 15:00:00
-psycopg 3:    2025-06-01 15:00:00
-pg8000:       2025-06-01 12:00:00
-```
-
-The bulk load repeats what its driver does, so switching `bulk_load` changes nothing, but switching the driver does. A `timestamptz` column (`DateTime(timezone=True)`) keeps the moment with every driver.
-
-**A float in a `NUMERIC` column without precision** may be stored with a different scale by the bulk load and by the row by row `INSERT`: `1.0` against `1`. The values are equal as numbers, so the next merge does not see a change.
-
-### CockroachDB
-
-CockroachDB runs `SERIALIZABLE` transactions by default. A merge step over many rows can fail with a transaction serialization error (`SQLSTATE 40001`). DBMerge retries the complete merge up to five times with a fresh connection and staging table. With `commit_all_steps=True`, stages committed before the retry remain committed; retry does not make the merge atomic. The tests also exercise `READ COMMITTED`, where CockroachDB retries statements internally.
-
-**COPY does not apply the limits of a column type.** The COPY of CockroachDB, which loads the staging table with `bulk_load=True`, stores a value that does not fit its column without an error: a string longer than `VARCHAR(n)` or `CHAR(n)` is cut to `n` characters, a number beyond the precision of `DECIMAL(p,s)` is stored as it is, and extra decimal places are not rounded. The row by row `INSERT` refuses or rounds such values, as PostgreSQL does with COPY too. Checked on CockroachDB 24.3 and 26.3. If your data may not fit the column types, pass `exec(bulk_load=False)` on CockroachDB.
-
-### MySQL and MariaDB
-
-- **The staging table is a regular table on MySQL** and a `TEMPORARY` one on MariaDB. MySQL can not refer to the same temporary table twice in one statement (`Can't reopen table`), which an `update_condition` or `insert_condition` built on `merge.temp_table` needs. A regular table can be left over by a process killed mid-merge — see [The Staging Table](DOCUMENTATION.md#the-staging-table).
-- **`Uuid` on MariaDB with SQLAlchemy 2.1** creates a column of MariaDB's native `UUID` type, where SQLAlchemy 2.0 created `CHAR(32)`. The native type refuses values that are not standard UUIDs, such as `87654321-4321-8765-4321-876543218765`; `uuid.uuid4()` and other standard UUIDs are fine.
-
-### MS SQL Server
-
-- **`datetimeoffset` with mssql-python.** A `datetimeoffset` column keeps the offset each value came with: `12:00+03:00` is stored as `12:00+03:00`, not as `09:00+00:00`. The bulk copy of mssql-python can not keep it: from Arrow it stores every value in UTC, and from tuples it keeps the offset but moves the time by it. A chunk where such a column has a value with an offset other than UTC is therefore loaded row by row, with a warning once per process. Values in UTC, and columns of other types, go through bulk copy.
-- **pyodbc** with `fast_executemany` writes an aware `datetime` into a `datetimeoffset` column as its wall-clock time with the offset of the client machine. DBMerge sends such values as text with their own offset instead, so `bulk_load` stores the same as the row by row `INSERT`.
-- **pyodbc on Python 3.15** has no ready-made wheel yet (5.3.0): pip builds it from source, which needs a C++ compiler and the unixODBC headers (`unixodbc-dev` on Debian and Ubuntu).
-- **pymssql** truncates microseconds to milliseconds. Its own bulk copy (`bulk_copy`) is not used: it refuses `date` values, drops the offset of an aware `datetime` and stores an empty string as `NULL`.
-
-### DuckDB
-
-- `duckdb:///:memory:` gives every connection a database of its own, so whatever DBMerge writes is invisible to the other connections of the engine. Use a database file.
-- DBMerge reads the table definition from DuckDB's own catalog rather than through SQLAlchemy reflection, which fails under SQLAlchemy 2.1 ([duckdb#27168](https://github.com/duckdb/duckdb/issues/27168)) and misreads some types under 2.0.
-
-### ClickHouse
-
-ClickHouse merges work differently from every other database; see [ClickHouse](DOCUMENTATION.md#clickhouse) in the documentation.
-
-- **23.8** is the oldest supported version for built-in merge operations. User-supplied SQL can require a newer version; see [ClickHouse conditions](DOCUMENTATION.md#how-the-merge-runs).
-- `source_table_name` can name a table of a PostgreSQL or MySQL database attached to ClickHouse with its database engine. The tests cover PostgreSQL 16 and 18 with ClickHouse 23.8 and newer (CI workflow "ClickHouse from PostgreSQL"); MySQL 8.4 was checked by hand.

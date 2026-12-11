@@ -10,6 +10,7 @@
 
 [![PyPI version](https://img.shields.io/pypi/v/dbmerge.svg)](https://pypi.org/project/dbmerge/)
 [![Python versions](https://img.shields.io/pypi/pyversions/dbmerge.svg)](https://pypi.org/project/dbmerge/)
+[![PyPI downloads per month](https://static.pepy.tech/badge/dbmerge/month)](https://pepy.tech/projects/dbmerge)
 
 [![PostgreSQL](https://github.com/pavel-v-sobolev/dbmerge/actions/workflows/test_postgresql.yml/badge.svg)](https://github.com/pavel-v-sobolev/dbmerge/actions/workflows/test_postgresql.yml) [![MariaDB](https://github.com/pavel-v-sobolev/dbmerge/actions/workflows/test_mariadb.yml/badge.svg)](https://github.com/pavel-v-sobolev/dbmerge/actions/workflows/test_mariadb.yml) [![SQLite](https://github.com/pavel-v-sobolev/dbmerge/actions/workflows/test_sqlite.yml/badge.svg)](https://github.com/pavel-v-sobolev/dbmerge/actions/workflows/test_sqlite.yml) [![MS SQL](https://github.com/pavel-v-sobolev/dbmerge/actions/workflows/test_mssql.yml/badge.svg)](https://github.com/pavel-v-sobolev/dbmerge/actions/workflows/test_mssql.yml) [![CockroachDB](https://github.com/pavel-v-sobolev/dbmerge/actions/workflows/test_cockroach.yml/badge.svg)](https://github.com/pavel-v-sobolev/dbmerge/actions/workflows/test_cockroach.yml) [![MySQL](https://github.com/pavel-v-sobolev/dbmerge/actions/workflows/test_mysql.yml/badge.svg)](https://github.com/pavel-v-sobolev/dbmerge/actions/workflows/test_mysql.yml) [![DuckDB](https://github.com/pavel-v-sobolev/dbmerge/actions/workflows/test_duckdb.yml/badge.svg)](https://github.com/pavel-v-sobolev/dbmerge/actions/workflows/test_duckdb.yml) [![ClickHouse](https://github.com/pavel-v-sobolev/dbmerge/actions/workflows/test_clickhouse.yml/badge.svg)](https://github.com/pavel-v-sobolev/dbmerge/actions/workflows/test_clickhouse.yml) [![Oracle](https://github.com/pavel-v-sobolev/dbmerge/actions/workflows/test_oracle.yml/badge.svg)](https://github.com/pavel-v-sobolev/dbmerge/actions/workflows/test_oracle.yml)
 
@@ -46,7 +47,7 @@ Tested and verified with:
 - ClickHouse
 - Oracle
 
-[COMPATIBILITY.md](https://github.com/pavel-v-sobolev/dbmerge/blob/main/COMPATIBILITY.md) lists the tested drivers and versions.
+[COMPATIBILITY.md](https://github.com/pavel-v-sobolev/dbmerge/blob/main/COMPATIBILITY.md) explains database-specific behavior and lists the tested drivers and versions.
 
 ## Installation
 
@@ -61,7 +62,7 @@ The library uses a context manager to handle database connections and ensure res
 
 
 ```python
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine
 from datetime import date
 from dbmerge import DBMerge
 
@@ -131,44 +132,23 @@ Here is a rough performance comparison for synchronizing data of different sizes
 | **MySQL** (PyMySQL) | ~2.2s | ~25.4s |
 | **CockroachDB** (psycopg2) | ~2.7s | ~47s |
 
-The staging table is loaded in bulk where the driver allows it: `COPY FROM STDIN` on PostgreSQL and CockroachDB, bulk copy on MS SQL Server, Arrow on DuckDB and ClickHouse, array DML (`executemany`) on Oracle. The other drivers of PostgreSQL (`psycopg`, `pg8000`) and CockroachDB (`psycopg`) are within a few percent of `psycopg2`; on MS SQL Server `pyodbc` takes ~1.7s / ~14.6s and `pymssql`, which loads row by row, ~11s for 100k rows. See [COMPATIBILITY.md](https://github.com/pavel-v-sobolev/dbmerge/blob/main/COMPATIBILITY.md#bulk-staging-load) for every driver.
+The staging table is loaded in bulk where the driver allows it: `COPY FROM STDIN` on PostgreSQL and CockroachDB, bulk copy on MS SQL Server, Arrow on DuckDB and ClickHouse, array DML (`executemany`) on Oracle. See [COMPATIBILITY.md](https://github.com/pavel-v-sobolev/dbmerge/blob/main/COMPATIBILITY.md#bulk-staging-load) for every driver.
 
 
-## Database-Specific Notes & Limitations
+## Before You Run a Merge
 
-- **PostgreSQL:** 
-  - Staging tables are real `TEMPORARY` tables, they are invisible to other connections and vanish with the session. `temp_schema` does not apply here and is quietly ignored — PostgreSQL keeps temporary tables in its own session schema.
-  - `JSONB` type is supported, but not `JSON` (as it cannot be compared to detect changes).
-- **MariaDB / MySQL:** 
-  - Does not detect changes in uppercase vs. lowercase or space padding by default (e.g., `'test' == ' Test'`). If this is important, you need to change the collation settings in your database.
-  - The schema is treated the same as the database, but schema settings are still supported by this library.
-  - A **string column of the merge key** needs an explicit length, because InnoDB shares one 3072-byte index budget between all columns of the key (e.g., `data_types={'Your Key Field': String(100)}`). Other string columns are created as `LONGTEXT` automatically.
-  - Timezone-aware datetimes lose their UTC offset: no MySQL/MariaDB type stores one. Normalize to UTC before merging if the offset matters.
-  - A `BOOLEAN` column is stored as `TINYINT(1)`, so a `delete_mark_field` there holds `0`/`1` rather than `False`/`True`.
-  - The staging table is `TEMPORARY` on MariaDB and a regular table on MySQL, which can not refer to one temporary table twice in a statement.
-- **SQLite:** Does not support schemas. If a schema setting is provided, it is automatically reset to `None` with a warning.
-- **MS SQL Server:** Use `pyodbc` or `mssql-python` for a fast staging load. `pymssql` loads row by row and keeps milliseconds only.
-- **CockroachDB:** Uses the official `sqlalchemy-cockroachdb` dialect (over `psycopg2` or `psycopg`); speaks the PostgreSQL wire protocol.
-  - `exec(commit_all_steps=False)` groups data writes in one transaction, not DDL. On a single-node benchmark, merging 200,000 rows took ~6s versus ~16s with step commits; the update phase showed no difference. A larger transaction can require a serialization retry.
-- **Oracle:** Through `python-oracledb` (`pip install dbmerge[oracle]`), tested on XE 21c in Thin mode. Staging uses a `GLOBAL TEMPORARY` table and array DML. Inferred strings become `CLOB` (a string key needs an explicit `String(length)`), datetimes become `TIMESTAMP`, and floats become `BINARY_DOUBLE`. DBMerge does not create Oracle users. See [Oracle support](https://github.com/pavel-v-sobolev/dbmerge/blob/main/ORACLE.md) for JSON, LOB and other type limitations.
-- **DuckDB:** Use a database file: with `duckdb:///:memory:` every connection gets a database of its own.
-- **ClickHouse:** Through `clickhouse-connect` (`pip install dbmerge[clickhouse]`). The target must be a `ReplacingMergeTree` ordered by the merge key; a changed row is written as a new version, so read the table with `FINAL`. See [ClickHouse](https://github.com/pavel-v-sobolev/dbmerge/blob/main/DOCUMENTATION.md#clickhouse).
+- **Deletion scope:** By default, DBMerge keeps target rows missing from the source. With `delete_mode='delete'` or `'mark'` and no `delete_condition`, the source is treated as a complete snapshot. If an empty source is accepted, every target row is deleted or marked.
+- **Column types:** When creating tables or columns automatically, DBMerge uses source types where available and can infer types from sampled values. Specify types explicitly when precision, length, or timezone handling matters.
+- **Commits:** On transactional backends, DBMerge commits each phase separately by default when it manages the transaction. If a later phase fails, earlier commits remain in place.
 
-## Data Loss Risks
-
-DBMerge modifies your target table in bulk, and three deliberate design trade-offs that may have negative effects on your data:
-- `delete_mode='delete'` or `'mark'` without `delete_condition` treats the source as a **complete** snapshot. An accepted empty source affects every target row.
-- automatic schema creation with default `can_create_table=True` and `can_create_columns=True` infers column types from a sample of your data.
-- default `commit_all_steps=True` commits each phase separately, so a failure leaves a partial result.
-
-Read [Data Loss Risks](https://github.com/pavel-v-sobolev/dbmerge/blob/main/DOCUMENTATION.md#data-loss-risks) for the full list and the pre-merge checklist.
+See [Before You Run a Merge](https://github.com/pavel-v-sobolev/dbmerge/blob/main/DOCUMENTATION.md#before-you-run-a-merge) for examples and a pre-merge checklist.
 
 ## Documentation
 
 - [Full Module Documentation](https://github.com/pavel-v-sobolev/dbmerge/blob/main/DOCUMENTATION.md)
 - [Merge recipes](https://github.com/pavel-v-sobolev/dbmerge/blob/main/GUIDES.md)
 - [Advanced Examples (Python)](https://github.com/pavel-v-sobolev/dbmerge/blob/main/user_guide.py)
-- [Compatibility matrix](https://github.com/pavel-v-sobolev/dbmerge/blob/main/COMPATIBILITY.md)
+- [Database and driver compatibility](https://github.com/pavel-v-sobolev/dbmerge/blob/main/COMPATIBILITY.md)
 - [Oracle support](https://github.com/pavel-v-sobolev/dbmerge/blob/main/ORACLE.md)
 - [ClickHouse guide](https://github.com/pavel-v-sobolev/dbmerge/blob/main/CLICKHOUSE.md) ([RU](https://github.com/pavel-v-sobolev/dbmerge/blob/main/CLICKHOUSE_RU.md))
 - [Development, tests and release checks](https://github.com/pavel-v-sobolev/dbmerge/blob/main/CONTRIBUTING.md)

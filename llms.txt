@@ -181,19 +181,13 @@ DBMerge attempts cleanup after execution or on context exit. PostgreSQL, SQLite,
 
 ## Database-specific notes
 
-- **PostgreSQL:** staging tables are `TEMPORARY`, so they stay out of `shared_buffers` and vanish with the session; `temp_schema` does not apply and is quietly ignored.
-- **MySQL/MariaDB:** `schema` is required. A **string column of the merge key** needs an explicit length (`data_types={'col': String(100)}`) because InnoDB shares one 3072-byte index budget between all key columns; other string columns become `LONGTEXT` automatically. Timezone-aware datetimes lose their UTC offset — no MySQL type stores one. Default collation ignores case and trailing spaces, so `'test'` and `' Test'` may not register as a change.
-- **SQLite:** no schema support; `schema`/`temp_schema` are reset to `None` with a warning.
-- **MS SQL Server:** use pyodbc or mssql-python (SQLAlchemy 2.1+) for a fast staging load; pymssql loads row by row and truncates microseconds to milliseconds.
-- **DuckDB:** use a database file: with `:memory:` every connection sees its own database.
-- **ClickHouse:** through clickhouse-connect (`clickhousedb://` or its client), server 23.8+. The target must be a `ReplacingMergeTree` whose `ORDER BY` is exactly the merge key; a changed row is written as a new version, so read the table with `FINAL`. No transactions, duplicate source keys are not refused. `source_table_name` can be any table or view ClickHouse reads, a PostgreSQL database attached with its database engine included; an `IN` of one column over a subquery in `source_condition` is run first, so that only the rows it picks are read from PostgreSQL. A `datetime` in a condition is compared as its moment, microseconds included. See the ClickHouse section of DOCUMENTATION.md.
-- **CockroachDB:** uses the `sqlalchemy-cockroachdb` dialect over the PostgreSQL wire protocol. `exec(commit_all_steps=False)` is markedly faster: one commit costs a consensus round whatever it carries (200 000 rows inserted in ~6s against ~16s on a single node; no difference on the update phase).
+See [compatibility notes by database](https://github.com/pavel-v-sobolev/dbmerge/blob/main/COMPATIBILITY.md#database-specific-notes--limitations) for schema and type handling, staging behavior, and driver differences. See the [ClickHouse API notes](https://github.com/pavel-v-sobolev/dbmerge/blob/main/DOCUMENTATION.md#clickhouse) for target table requirements, SQL sources and merge semantics.
 
 ## Docs
 
-- [DOCUMENTATION.md](https://github.com/pavel-v-sobolev/dbmerge/blob/main/DOCUMENTATION.md): full API reference, plus a **Data Loss Risks** section covering deletion semantics, type conversion and non-atomic commits.
+- [DOCUMENTATION.md](https://github.com/pavel-v-sobolev/dbmerge/blob/main/DOCUMENTATION.md): full API reference. [Before You Run a Merge](https://github.com/pavel-v-sobolev/dbmerge/blob/main/DOCUMENTATION.md#before-you-run-a-merge) covers deletion scope, inferred column types and commit behavior.
 - [GUIDES.md](https://github.com/pavel-v-sobolev/dbmerge/blob/main/GUIDES.md): full and scoped snapshots, plus SQL inputs.
 - [TRACKING_AND_MARTS.md](https://github.com/pavel-v-sobolev/dbmerge/blob/main/TRACKING_AND_MARTS.md): optional journal, leases and mart lifecycle.
-- [README.md](https://github.com/pavel-v-sobolev/dbmerge/blob/main/README.md): overview, benchmarks, database-specific limitations.
-- [COMPATIBILITY.md](https://github.com/pavel-v-sobolev/dbmerge/blob/main/COMPATIBILITY.md): tested databases, drivers and versions, the bulk staging load of each driver, and where drivers store data differently.
+- [README.md](https://github.com/pavel-v-sobolev/dbmerge/blob/main/README.md): overview, quick start and benchmarks.
+- [COMPATIBILITY.md](https://github.com/pavel-v-sobolev/dbmerge/blob/main/COMPATIBILITY.md): database-specific behavior, driver notes, tested versions and bulk staging loaders.
 - [user_guide.py](https://github.com/pavel-v-sobolev/dbmerge/blob/main/user_guide.py): runnable advanced examples.
