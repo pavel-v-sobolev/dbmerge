@@ -1,6 +1,37 @@
 # DBMerge Compatibility
 
-Start with the notes for your database, then check the [tested driver matrix](#databases-and-drivers) and [staging loaders](#bulk-staging-load).
+## Databases and Drivers
+
+Select a database for general compatibility notes or a driver for details on its behavior. For loader settings and fallbacks, see [Bulk Staging Load](#bulk-staging-load).
+
+| Database | Driver | Engine URL | SQLAlchemy 2.0 | SQLAlchemy 2.1 | Bulk staging load | Measured: row by row → bulk |
+|---|---|---|---|---|---|---|
+| [PostgreSQL](#postgresql) | [psycopg2](#postgresql-drivers) | `postgresql+psycopg2://` | ✅ | ✅ | `COPY FROM STDIN` | 1M rows: 24 s → 5.5 s |
+| [PostgreSQL](#postgresql) | [psycopg 3](#postgresql-drivers) | `postgresql+psycopg://` | ✅ | ✅ | `COPY FROM STDIN` | 1M rows: 15.6 s → 5.3 s |
+| [PostgreSQL](#postgresql) | [pg8000](#pg8000) | `postgresql+pg8000://` | ✅ | ✅ | `COPY FROM STDIN` | 1M rows: 192 s → 5.4 s |
+| [CockroachDB](#cockroachdb) | [psycopg2 + sqlalchemy-cockroachdb](#cockroachdb-drivers) | `cockroachdb://` | ✅ | ✅ ³ | `COPY FROM STDIN` | 1M rows: 24 s → 5.5 s |
+| [CockroachDB](#cockroachdb) | [psycopg 3 + sqlalchemy-cockroachdb](#cockroachdb-drivers) | `cockroachdb+psycopg://` | ✅ | ✅ ³ | `COPY FROM STDIN` | 1M rows: 15.6 s → 5.3 s |
+| [MariaDB](#mariadb) | [MariaDB Connector/Python](#mariadb-connectorpython) | `mariadb+mariadbconnector://` | ✅ | ✅ | — | — |
+| [MySQL](#mysql) | [PyMySQL](#mysql-drivers) | `mysql+pymysql://` | ✅ | ✅ | — | — |
+| [MySQL](#mysql) | [mysql-connector-python](#mysql-drivers) | `mysql+mysqlconnector://` | ✅ | ✅ | — | — |
+| [MySQL](#mysql) | [mysqlclient](#mysql-drivers) | `mysql+mysqldb://` | ✅ | ✅ | — | — |
+| [MS SQL Server](#ms-sql-server) | [pyodbc + ODBC Driver 18](#pyodbc) | `mssql+pyodbc://` | ✅ | ✅ | `fast_executemany` | 100k rows: 61.7 s → 3.1 s |
+| [MS SQL Server](#ms-sql-server) | [mssql-python](#mssql-python) | `mssql+mssqlpython://` | — ¹ | ✅ | bulk copy | 200k rows: 121.6 s → 2.5 s |
+| [MS SQL Server](#ms-sql-server) | [pymssql](#pymssql) | `mssql+pymssql://` | ⚠️ ² | ⚠️ ² | — | — |
+| [SQLite](#sqlite) | [sqlite3 (standard library)](#sqlite3) | `sqlite://` | ✅ | ✅ | — | — |
+| [DuckDB](#duckdb) | [duckdb_engine](#duckdb_engine) | `duckdb://` | ✅ | ✅ | Arrow | 200k rows: 3.6 s → 0.34 s |
+| [ClickHouse](#clickhouse) | [clickhouse-connect](#clickhouse-connect) | `clickhousedb://`, or a client | ✅ | ✅ | Arrow | 1M rows: 20 s → 1.3 s |
+| [Oracle XE 21c](#oracle) | [python-oracledb (Thin)](#python-oracledb) | `oracle+oracledb://` | ⚠️ ⁴ | ⚠️ ⁴ | executemany (array DML) | 200k rows: 0.76 s → 0.33 s |
+
+✅ tested  ·  ⚠️ tested with the limitation in the note  ·  — unavailable or no specialized loader/measurement, depending on the column. A tested combination does not imply that every database-specific type or feature is portable.
+
+1. SQLAlchemy has the `mssql+mssqlpython` dialect only from 2.1 on.
+2. pymssql truncates microseconds to milliseconds and has no specialized staging loader. Prefer [pyodbc](#pyodbc) or [mssql-python](#mssql-python) for fast staging.
+3. sqlalchemy-cockroachdb 2.0.4 declares `SQLAlchemy<2.1`, so with SQLAlchemy 2.1 it has to be 2.0.3, the last release without that limit. The tests ran with 2.0.3 on SQLAlchemy 2.1 and with 2.0.4 on SQLAlchemy 2.0.
+
+4. Oracle XE 21.3 runs the shared merge suite on SQLAlchemy 2.0 and 2.1. The native-JSON scenario is skipped; loader parity uses explicit JSON text. Additional Oracle tests cover LOBs, transaction cleanup and the array-DML loader. See [Oracle support](ORACLE.md) for limitations and test setup.
+
+**Versions in the tests:** PostgreSQL 18, CockroachDB 24.3, MariaDB 10.11, MySQL 8.4, SQL Server 2022, SQLite 3.50, DuckDB 1.5 and 2.0, ClickHouse 23.8, 24.8 and 26.10; Python 3.14 and 3.15 with pandas 3, polars and pyarrow, and Python 3.10 and 3.12 without pyarrow (SQLite, DuckDB, PostgreSQL). The oldest ClickHouse DBMerge accepts is 23.8. SQLAlchemy 2.1 needs Python 3.11 or newer.
 
 ## Database-Specific Notes & Limitations
 
@@ -9,11 +40,14 @@ Start with the notes for your database, then check the [tested driver matrix](#d
 - Staging uses a session-local `TEMPORARY` table. Other connections cannot see it, and PostgreSQL drops it when the session ends. DBMerge ignores `temp_schema`.
 - Use `JSONB` rather than `JSON` for data that DBMerge needs to compare. PostgreSQL does not provide an equality operator for `JSON`.
 
-**Driver notes**
+#### PostgreSQL drivers
 
 - **psycopg2, psycopg 3 and pg8000** use `COPY FROM STDIN` where possible. In a `timestamp` column without time zone, psycopg2 and psycopg 3 convert an aware `datetime` to the session `TimeZone`, while pg8000 converts it to UTC. For example, with `TimeZone='Europe/Moscow'`, `2025-06-01 12:00:00+00:00` is stored as `15:00:00` by psycopg2 and psycopg 3, and as `12:00:00` by pg8000. Bulk loading follows the driver's behavior. `timestamptz` (`DateTime(timezone=True)`) preserves the instant with all three.
 - With these drivers, a float in an unconstrained `NUMERIC` column may be stored with a different scale by `COPY` and a regular `INSERT` (`1.0` versus `1`). The values compare equal, so a subsequent merge does not update the row.
-- **pg8000 1.31.5** does not connect with scramp 1.5.0 (`AttributeError: module 'scramp' has no attribute 'make_channel_binding'`). Use pg8000 1.31.6, which fixes it, or pin `scramp<1.5` if you must stay on pg8000 1.31.5.
+
+##### pg8000
+
+**pg8000 1.31.5** does not connect with scramp 1.5.0 (`AttributeError: module 'scramp' has no attribute 'make_channel_binding'`). Use pg8000 1.31.6, which fixes it, or pin `scramp<1.5` if you must stay on pg8000 1.31.5. See also the [shared PostgreSQL driver notes](#postgresql-drivers).
 
 ### CockroachDB
 
@@ -21,7 +55,9 @@ Start with the notes for your database, then check the [tested driver matrix](#d
 - Under the default `SERIALIZABLE` isolation level, a merge can encounter a retryable serialization error (`SQLSTATE 40001`). When DBMerge owns the connection, it retries the whole merge up to five times with a fresh connection and staging table. Earlier commits remain in place when step commits are enabled. The tests also exercise `READ COMMITTED`.
 - `COPY` does not enforce column limits in the same way as `INSERT`: a value can be truncated to `VARCHAR(n)` or `CHAR(n)`, and `DECIMAL(p,s)` values can retain extra digits or exceed the declared precision. This was checked on CockroachDB 24.3 and 26.3. If you rely on the validation or rounding of regular inserts, use `exec(bulk_load=False)`.
 
-**Driver notes.** Use the `sqlalchemy-cockroachdb` dialect with psycopg2 or psycopg 3 over the PostgreSQL wire protocol. See the [driver matrix](#databases-and-drivers) for the dialect versions tested with each SQLAlchemy version.
+#### CockroachDB drivers
+
+Use the `sqlalchemy-cockroachdb` dialect with psycopg2 or psycopg 3 over the PostgreSQL wire protocol. See the [driver matrix](#databases-and-drivers) for the dialect versions tested with each SQLAlchemy version.
 
 ### MySQL
 
@@ -35,37 +71,51 @@ Start with the notes for your database, then check the [tested driver matrix](#d
 - Datetime columns do not preserve per-value UTC offsets. To preserve the instant, normalize aware values to UTC before merging; store the original offset separately if you need it.
 - `BOOLEAN` is stored as `TINYINT(1)`. Raw SQL may return `0` or `1` for `delete_mark_field`, depending on the driver and result typing.
 
-**Driver notes.** The tested drivers are PyMySQL, mysql-connector-python and mysqlclient. DBMerge uses regular inserts rather than a specialized staging loader for these drivers.
+#### MySQL drivers
+
+The tested drivers are PyMySQL, mysql-connector-python and mysqlclient. DBMerge uses regular inserts rather than a specialized staging loader for these drivers.
 
 ### MariaDB
 
 - Staging uses a session-local `TEMPORARY` table. The [MySQL and MariaDB shared notes](#behavior-shared-by-mysql-and-mariadb) cover schemas, collation, strings, timestamps and booleans.
 - With SQLAlchemy 2.1, `Uuid` creates a native `UUID` column; with 2.0 it creates `CHAR(32)`. MariaDB's native type rejects nonstandard UUIDs such as `87654321-4321-8765-4321-876543218765`; values from `uuid.uuid4()` work.
 
-**Driver notes.** MariaDB Connector/Python is tested. DBMerge uses regular inserts for staging.
+#### MariaDB Connector/Python
+
+DBMerge uses regular inserts for staging with this driver.
 
 ### MS SQL Server
 
 - Staging uses a regular table. A `datetimeoffset` column preserves the offset of each value, unlike a timezone-naive `datetime` or `datetime2` column.
 
-**Driver notes**
+#### pyodbc
 
-- **pyodbc** uses `fast_executemany`. DBMerge sends aware values for `datetimeoffset` as text including their offsets, because binding them directly on that path can use the client's offset instead. If `fast_executemany` fails, DBMerge rolls back the chunk to a savepoint and retries with regular inserts. On Python 3.15, pyodbc 5.3.0 has to be built from source, which requires a C++ compiler and the unixODBC headers (`unixodbc-dev` on Debian and Ubuntu).
-- **mssql-python** uses bulk copy with SQLAlchemy 2.1 or later. Bulk copy runs on a second connection. With `con=` set to an open `Connection`, DBMerge uses regular inserts on that connection instead. A chunk also falls back to regular inserts if bulk copy fails or if it contains a non-UTC `datetimeoffset` value: Arrow normalizes the offset to UTC, and the tuple path can shift the wall-clock time.
-- **pymssql** uses regular inserts and truncates microseconds to milliseconds (`12:00:00.123456` becomes `12:00:00.123`). DBMerge does not use this driver's `bulk_copy`: it rejects `date` values, drops offsets from aware `datetime` values and stores an empty string as `NULL`.
+pyodbc uses `fast_executemany`. DBMerge sends aware values for `datetimeoffset` as text including their offsets, because binding them directly on that path can use the client's offset instead. If `fast_executemany` fails, DBMerge rolls back the chunk to a savepoint and retries with regular inserts. On Python 3.15, pyodbc 5.3.0 has to be built from source, which requires a C++ compiler and the unixODBC headers (`unixodbc-dev` on Debian and Ubuntu).
+
+#### mssql-python
+
+mssql-python uses bulk copy with SQLAlchemy 2.1 or later. Bulk copy runs on a second connection. With `con=` set to an open `Connection`, DBMerge uses regular inserts on that connection instead. A chunk also falls back to regular inserts if bulk copy fails or if it contains a non-UTC `datetimeoffset` value: Arrow normalizes the offset to UTC, and the tuple path can shift the wall-clock time.
+
+#### pymssql
+
+pymssql uses regular inserts and truncates microseconds to milliseconds (`12:00:00.123456` becomes `12:00:00.123`). DBMerge does not use this driver's `bulk_copy`: it rejects `date` values, drops offsets from aware `datetime` values and stores an empty string as `NULL`.
 
 ### SQLite
 
 - DBMerge ignores `schema`, `source_schema` and `temp_schema` on SQLite, logging a warning for each setting supplied. Staging uses a session-local temporary table.
 
-**Driver notes.** The standard-library `sqlite3` driver is tested. DBMerge uses regular inserts for staging.
+#### sqlite3
+
+DBMerge uses regular inserts for staging with the standard-library `sqlite3` driver.
 
 ### DuckDB
 
 - Use a database file if you need other connections to see the merge results. An unnamed in-memory database is local to the physical connection that opened it.
 - Staging uses a temporary table in DuckDB's `temp` catalog; DBMerge ignores `temp_schema`.
 
-**Driver notes.** With `duckdb_engine`, DBMerge reads types from DuckDB's own catalog because SQLAlchemy reflection fails under 2.1 ([duckdb#27168](https://github.com/duckdb/duckdb/issues/27168)) and misreads some types under 2.0. Staging uses Arrow when available and falls back to regular inserts if Arrow cannot represent a chunk (for example, because a column contains mixed types).
+#### duckdb_engine
+
+With `duckdb_engine`, DBMerge reads types from DuckDB's own catalog because SQLAlchemy reflection fails under 2.1 ([duckdb#27168](https://github.com/duckdb/duckdb/issues/27168)) and misreads some types under 2.0. Staging uses Arrow when available and falls back to regular inserts if Arrow cannot represent a chunk (for example, because a column contains mixed types).
 
 ### ClickHouse
 
@@ -73,7 +123,9 @@ Start with the notes for your database, then check the [tested driver matrix](#d
 - Built-in merge operations require ClickHouse 23.8 or later. User-supplied SQL can require a newer server; see [ClickHouse conditions](DOCUMENTATION.md#how-the-merge-runs).
 - `source_table_name` can name a table in a PostgreSQL or MySQL database attached to ClickHouse. CI covers PostgreSQL 16 and 18 with ClickHouse 23.8 and newer; MySQL 8.4 was checked manually.
 
-**Driver notes.** Use `clickhouse-connect` (`pip install dbmerge[clickhouse]`), either with a `clickhousedb://` engine or directly as a client. Python data loads in bulk via Arrow when available, or through the driver's native protocol when pyarrow is missing or staging contains a `Point`. `bulk_load` has no effect; SQL sources use `INSERT … SELECT` regardless of `bulk_load` or `chunk_size`. DBMerge rejects `clickhouse-sqlalchemy` engines (`clickhouse://`, `clickhouse+native://`): they do not retain the session-local staging table across statements.
+#### clickhouse-connect
+
+Use `clickhouse-connect` (`pip install dbmerge[clickhouse]`), either with a `clickhousedb://` engine or directly as a client. Python data loads in bulk via Arrow when available, or through the driver's native protocol when pyarrow is missing or staging contains a `Point`. `bulk_load` has no effect; SQL sources use `INSERT … SELECT` regardless of `bulk_load` or `chunk_size`. DBMerge rejects `clickhouse-sqlalchemy` engines (`clickhouse://`, `clickhouse+native://`): they do not retain the session-local staging table across statements.
 
 ### Oracle
 
@@ -81,40 +133,9 @@ Start with the notes for your database, then check the [tested driver matrix](#d
 - Inferred non-key strings become `CLOB`, datetimes become `TIMESTAMP`, and floats become `BINARY_DOUBLE`. Give string keys an explicit `String(length)`.
 - Oracle schemas are users and must already exist; DBMerge does not create them. See [Oracle support](ORACLE.md) for cross-schema privileges and JSON, LOB and other type limitations.
 
-**Driver notes.** Install `python-oracledb` with `pip install dbmerge[oracle]`. Thin mode was tested against Oracle XE 21c. The specialized staging loader calls `cursor.executemany` directly (array DML). If the driver rejects a chunk, for example with `DPY-3013` for mixed Python types, DBMerge rolls back to a savepoint and retries with regular inserts.
+#### python-oracledb
 
----
-
-## Databases and Drivers
-
-| Database | Driver | Engine URL | SQLAlchemy 2.0 | SQLAlchemy 2.1 | Bulk staging load | Measured: row by row → bulk |
-|---|---|---|---|---|---|---|
-| PostgreSQL | psycopg2 | `postgresql+psycopg2://` | ✅ | ✅ | `COPY FROM STDIN` | 1M rows: 24 s → 5.5 s |
-| PostgreSQL | psycopg 3 | `postgresql+psycopg://` | ✅ | ✅ | `COPY FROM STDIN` | 1M rows: 15.6 s → 5.3 s |
-| PostgreSQL | pg8000 | `postgresql+pg8000://` | ✅ | ✅ | `COPY FROM STDIN` | 1M rows: 192 s → 5.4 s |
-| CockroachDB | psycopg2 + sqlalchemy-cockroachdb | `cockroachdb://` | ✅ | ✅ ³ | `COPY FROM STDIN` | 1M rows: 24 s → 5.5 s |
-| CockroachDB | psycopg 3 + sqlalchemy-cockroachdb | `cockroachdb+psycopg://` | ✅ | ✅ ³ | `COPY FROM STDIN` | 1M rows: 15.6 s → 5.3 s |
-| MariaDB | MariaDB Connector/Python | `mariadb+mariadbconnector://` | ✅ | ✅ | — | — |
-| MySQL | PyMySQL | `mysql+pymysql://` | ✅ | ✅ | — | — |
-| MySQL | mysql-connector-python | `mysql+mysqlconnector://` | ✅ | ✅ | — | — |
-| MySQL | mysqlclient | `mysql+mysqldb://` | ✅ | ✅ | — | — |
-| MS SQL Server | pyodbc + ODBC Driver 18 | `mssql+pyodbc://` | ✅ | ✅ | `fast_executemany` | 100k rows: 61.7 s → 3.1 s |
-| MS SQL Server | mssql-python | `mssql+mssqlpython://` | — ¹ | ✅ | bulk copy | 200k rows: 121.6 s → 2.5 s |
-| MS SQL Server | pymssql | `mssql+pymssql://` | ⚠️ ² | ⚠️ ² | — | — |
-| SQLite | sqlite3 (standard library) | `sqlite://` | ✅ | ✅ | — | — |
-| DuckDB | duckdb_engine | `duckdb://` | ✅ | ✅ | Arrow | 200k rows: 3.6 s → 0.34 s |
-| ClickHouse | clickhouse-connect | `clickhousedb://`, or a client | ✅ | ✅ | Arrow | 1M rows: 20 s → 1.3 s |
-| Oracle XE 21c | python-oracledb (Thin) | `oracle+oracledb://` | ⚠️ ⁴ | ⚠️ ⁴ | executemany (array DML) | 200k rows: 0.76 s → 0.33 s |
-
-✅ tested  ·  ⚠️ tested with the limitation in the note  ·  — unavailable or no specialized loader/measurement, depending on the column. A tested combination does not imply that every database-specific type or feature is portable.
-
-1. SQLAlchemy has the `mssql+mssqlpython` dialect only from 2.1 on.
-2. pymssql truncates microseconds to milliseconds and has no specialized staging loader. Prefer pyodbc or mssql-python for fast staging; see [MS SQL Server](#ms-sql-server).
-3. sqlalchemy-cockroachdb 2.0.4 declares `SQLAlchemy<2.1`, so with SQLAlchemy 2.1 it has to be 2.0.3, the last release without that limit. The tests ran with 2.0.3 on SQLAlchemy 2.1 and with 2.0.4 on SQLAlchemy 2.0.
-
-4. Oracle XE 21.3 runs the shared merge suite on SQLAlchemy 2.0 and 2.1. The native-JSON scenario is skipped; loader parity uses explicit JSON text. Additional Oracle tests cover LOBs, transaction cleanup and the array-DML loader. See [Oracle support](ORACLE.md) for limitations and test setup.
-
-**Versions in the tests:** PostgreSQL 18, CockroachDB 24.3, MariaDB 10.11, MySQL 8.4, SQL Server 2022, SQLite 3.50, DuckDB 1.5 and 2.0, ClickHouse 23.8, 24.8 and 26.10; Python 3.14 and 3.15 with pandas 3, polars and pyarrow, and Python 3.10 and 3.12 without pyarrow (SQLite, DuckDB, PostgreSQL). The oldest ClickHouse DBMerge accepts is 23.8. SQLAlchemy 2.1 needs Python 3.11 or newer.
+Install `python-oracledb` with `pip install dbmerge[oracle]`. Thin mode was tested against Oracle XE 21c. The specialized staging loader calls `cursor.executemany` directly (array DML). If the driver rejects a chunk, for example with `DPY-3013` for mixed Python types, DBMerge rolls back to a savepoint and retries with regular inserts.
 
 ---
 
@@ -139,7 +160,7 @@ See [geographic coordinate examples](DOCUMENTATION.md#geographic-coordinates) fo
 
 Every merge first loads the data into a staging table (see [The Staging Table](DOCUMENTATION.md#the-staging-table)). By default this is SQLAlchemy's `INSERT` with many parameter sets, which most drivers send row by row. Where the database and its driver offer a faster way, `exec()` uses it, and stores exactly the same values as the row by row `INSERT` would — with one exception, values that do not fit their column on CockroachDB (see [CockroachDB](#cockroachdb)). `exec(bulk_load=False)` turns it off.
 
-The last column reports sample staging-load timings, not whole-merge timings. Row counts differ by dataset. The ClickHouse comparison is native protocol → Arrow, not `bulk_load=False` → `True`. The CockroachDB figures reuse the corresponding PostgreSQL driver measurements. On Oracle both paths use array DML (`cursor.executemany`); the specialized path bypasses SQLAlchemy execution overhead, not Oracle's transaction model.
+The last column of the [compatibility matrix](#databases-and-drivers) reports sample staging-load timings, not whole-merge timings. Row counts differ by dataset. The ClickHouse comparison is native protocol → Arrow, not `bulk_load=False` → `True`. The CockroachDB figures reuse the corresponding PostgreSQL driver measurements. On Oracle both paths use array DML (`cursor.executemany`); the specialized path bypasses SQLAlchemy execution overhead, not Oracle's transaction model.
 
 **pyarrow** is optional everywhere, including ClickHouse. Without it:
 
@@ -149,7 +170,7 @@ The last column reports sample staging-load timings, not whole-merge timings. Ro
 
 In these cases DBMerge logs a warning once per process: install pyarrow to load faster. mssql-python without pyarrow sends the bulk copy as tuples, with no warning.
 
-**ClickHouse always loads in bulk**; see [ClickHouse driver notes](#clickhouse) for the choice of loader.
+**ClickHouse always loads in bulk**; see [clickhouse-connect](#clickhouse-connect) for the choice of loader.
 
 ### Special characters in identifiers
 
