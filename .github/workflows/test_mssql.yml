@@ -55,6 +55,9 @@ jobs:
         if: matrix.engine == 'mssql'
         run: |
           set -o pipefail
+          # unixodbc-dev supplies headers, not the odbcinst executable needed by msodbcsql18.
+          ubuntu=(-o Dir::Etc::sourcelist=sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${ubuntu[@]}" -o Acquire::Retries=3 install -y odbcinst
           if odbcinst -q -d -n 'ODBC Driver 18 for SQL Server'; then
             exit 0
           fi
