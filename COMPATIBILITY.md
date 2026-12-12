@@ -145,8 +145,13 @@ Install `python-oracledb` with `pip install dbmerge[oracle]`. Thin mode was test
 |---|---|---|
 | PostgreSQL | Supported | Supported |
 | SQLite | Supported | SQLite 3.35 or later |
-| MariaDB, MySQL, MS SQL Server, CockroachDB, DuckDB and Oracle | Supported | Not supported |
-| ClickHouse | Not supported | Not supported |
+| CockroachDB | Supported | Native `RETURNING` (tested on 24.3) |
+| DuckDB | Supported | Native `RETURNING` (tested on 1.5 and 2.0) |
+| MS SQL Server | Supported | Native `OUTPUT` on targets without enabled DML triggers (tested on 2022) |
+| MariaDB | Supported | Not supported: 10.11 lacks `UPDATE ... RETURNING`; 13.0 only supports it for single-table updates, not DBMerge's joined update |
+| MySQL | Supported | Not supported: the 8.4 DML statements do not return affected rows |
+| Oracle | Supported | Not supported: XE 21c does not accept `RETURNING INTO` on DBMerge's bulk `INSERT ... SELECT` |
+| ClickHouse | Not supported: needs a separate forecast for `ReplacingMergeTree` row versions | Not supported: even `INSERT ... RETURNING` in 26.11 does not cover the physical delete phase |
 
 See [preview semantics](DOCUMENTATION.md#previewing-a-merge) and [returned row images](DOCUMENTATION.md#returning-affected-rows). Unsupported modes are refused before target DDL or DML.
 

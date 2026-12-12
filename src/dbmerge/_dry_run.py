@@ -14,7 +14,7 @@ from sqlalchemy.types import TypeEngine
 
 DRY_RUN_DIALECTS = frozenset({'postgresql', 'sqlite', 'duckdb', 'mysql', 'mariadb',
                               'mssql', 'cockroachdb', 'oracle'})
-RETURNING_DIALECTS = frozenset({'postgresql', 'sqlite'})
+RETURNING_DIALECTS = frozenset({'postgresql', 'sqlite', 'cockroachdb', 'duckdb', 'mssql'})
 
 
 def reject_embedded_dml(expression):

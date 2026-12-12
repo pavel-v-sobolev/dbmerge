@@ -39,6 +39,57 @@ def target(engine_name):
         Table(name, MetaData(), schema=schema).drop(engine, checkfirst=False)
 
 
+@pytest.mark.parametrize('engine_name', [name for name, url in engines.items()
+                                        if make_url(url).get_backend_name() in RETURNING_DIALECTS])
+@pytest.mark.parametrize('mode', ['keys', 'rows'])
+def test_native_returning_includes_server_defaults_and_omits_noops(target, mode):
+    engine, name, schema = target
+    table = Table(name, MetaData(), Column('id', Integer, primary_key=True, autoincrement=False),
+                  Column('amount', Integer), Column('stamp', Integer, server_default='17'), schema=schema)
+    table.create(engine)
+    data = [{'id': 1, 'amount': 10}, {'id': 2, 'amount': 20}]
+    expected = data if mode == 'rows' else [{'id': 1}, {'id': 2}]
+    if mode == 'rows':
+        expected = [dict(row, stamp=17) for row in expected]
+
+    for changed in (True, False):
+        with DBMerge(engine, name, data, schema=schema, delete_mode='delete', returning=mode) as merge:
+            result = merge.exec()
+        assert (result.inserted_row_count, result.updated_row_count, result.deleted_row_count) == (
+            len(data) if changed else 0, 0, 0)
+        assert sorted(result.changes.inserted, key=lambda row: row['id']) == (expected if changed else [])
+        assert not result.changes.updated and not result.changes.deleted
+
+
+@pytest.mark.parametrize('engine_name', [name for name, url in engines.items()
+                                        if make_url(url).get_backend_name() == 'mssql'])
+def test_mssql_returning_rejects_enabled_trigger_before_target_changes(target):
+    engine, name, schema = target
+    table = Table(name, MetaData(), Column('id', Integer, primary_key=True, autoincrement=False), schema=schema)
+    table.create(engine)
+    quote = engine.dialect.identifier_preparer.quote
+    table_name = engine.dialect.identifier_preparer.format_table(table, use_schema=True)
+    trigger = quote(name + '_delete')
+    with engine.begin() as conn:
+        conn.execute(table.insert(), {'id': 1})
+        conn.exec_driver_sql(f'CREATE TRIGGER {trigger} ON {table_name} AFTER DELETE AS BEGIN SET NOCOUNT ON; END')
+    before = _target_snapshot(engine, table)
+    data = [{'id': 2, 'extra': 42}]
+    for mode in ('keys', 'rows'):
+        with pytest.raises(IncorrectParameter, match='enabled DML triggers'):
+            DBMerge(engine, name, data, schema=schema, returning=mode, delete_mode='delete')
+        assert _target_snapshot(engine, table) == before
+
+    # Preview is still allowed, and a disabled trigger does not prevent OUTPUT.
+    with DBMerge(engine, name, data, schema=schema, dry_run=True, returning='keys', delete_mode='delete') as merge:
+        assert merge.exec().changes == MergeChanges(inserted=[{'id': 2}], deleted=[{'id': 1}])
+    assert _target_snapshot(engine, table) == before
+    with engine.begin() as conn:
+        conn.exec_driver_sql(f'DISABLE TRIGGER {trigger} ON {table_name}')
+    with DBMerge(engine, name, data, schema=schema, returning='keys', delete_mode='delete') as merge:
+        assert merge.exec().changes == MergeChanges(inserted=[{'id': 2}], deleted=[{'id': 1}])
+
+
 @pytest.mark.parametrize('engine_name', list(engines))
 def test_preview_new_table_with_insert_guard(target):
     engine, name, schema = target
@@ -356,12 +407,19 @@ def test_preview_and_returning_preserve_caller_transaction(sqlite_engine):
         assert not conn.exec_driver_sql('SELECT id FROM facts').all()
 
 
-def test_unsupported_returning_fails_before_connecting(tmp_path):
-    pytest.importorskip('duckdb_engine')
-    engine = create_engine(f'duckdb:///{tmp_path / "not_created.duckdb"}')
+@pytest.mark.parametrize(('url', 'driver', 'options', 'error'), [
+    ('mysql+pymysql://', 'pymysql', {'returning': 'keys'}, 'returning is not supported on mysql'),
+    ('mariadb+pymysql://', 'pymysql', {'returning': 'keys'}, 'returning is not supported on mariadb'),
+    ('oracle+oracledb://', 'oracledb', {'returning': 'keys'}, 'returning is not supported on oracle'),
+    ('clickhousedb://', 'clickhouse_connect', {'returning': 'keys'}, 'returning is not supported on clickhousedb'),
+    ('clickhousedb://', 'clickhouse_connect', {'dry_run': True}, 'dry_run is not supported on clickhousedb'),
+])
+def test_unsupported_modes_fail_before_connecting(url, driver, options, error):
+    pytest.importorskip(driver)
+    engine = create_engine(url)
+    event.listen(engine, 'do_connect', lambda *args: pytest.fail('must not connect for unsupported returning'))
     try:
-        with pytest.raises(IncorrectParameter, match='returning is not supported on duckdb'):
-            DBMerge(engine, 'facts', [{'id': 1}], key=['id'], returning='keys')
-        assert not list(tmp_path.iterdir())
+        with pytest.raises(IncorrectParameter, match=error):
+            DBMerge(engine, 'facts', [{'id': 1}], key=['id'], **options)
     finally:
         engine.dispose()

@@ -200,7 +200,7 @@ ALEMBIC_DEFAULT_IMPL_DIALECTS = ('duckdb',)
 CLICKHOUSE_DIALECT = 'clickhousedb'
 DIALECT_MODULES = {CLICKHOUSE_DIALECT: 'clickhouse', 'duckdb': 'duckdb', 'cockroachdb': 'cockroach',
                    'postgresql': 'postgresql',
-                   'oracle': 'oracle'}
+                   'oracle': 'oracle', 'mssql': 'mssql'}
 
 @dataclass
 class mergeResult:
@@ -639,6 +639,9 @@ class DBMerge:
 
             self.table = self._load_table_metadata_from_db(self.table_name,self.schema)
             self._physical_target = self.table if dry_run else None
+            if not dry_run and returning is not None and self.table is not None:
+                if hook := self._dialect_hook('validate_returning_target'):
+                    hook(self)
             
 
 

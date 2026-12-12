@@ -267,7 +267,9 @@ Use `returning="keys"` for dictionaries containing just the merge-key columns (i
 | `deleted`, `delete_mode="delete"` | Before removal |
 | `deleted`, `delete_mode="mark"` | After marking; rows already marked are omitted |
 
-In a regular PostgreSQL or SQLite merge, the database returns rows from the DML statement itself. This is not a journal of cascades, trigger side effects, or later changes. In particular SQLite does not include subsequent `AFTER` trigger changes in the returned row image. With a caller-owned transaction, the returned rows are not committed until the caller commits. A failed merge raises rather than returning a partial change list, even if earlier phases were committed.
+In a regular PostgreSQL, SQLite, CockroachDB, DuckDB or SQL Server merge, rows come from the DML statement itself (`RETURNING`, or `OUTPUT` on SQL Server). This is not a journal of cascades, trigger side effects, or later changes. In particular SQLite does not include subsequent `AFTER` trigger changes in the returned row image. With a caller-owned transaction, the returned rows are not committed until the caller commits. A failed merge raises rather than returning a partial change list, even if earlier phases were committed.
+
+SQL Server rejects targets with enabled DML triggers when real `returning` is requested, even if the input would not fire that trigger. `dry_run` can still preview such a target without firing the trigger. SQL Server's normal `OUTPUT` restrictions also apply to returned columns, for example computed columns that use data-accessing scalar functions; use `returning="keys"` if only a non-key column is incompatible.
 
 With `dry_run=True`, the same lists describe candidates. Row images combine staged assignments and values from the unchanged target; columns whose values are only known at write time (for example new audit timestamps, generated columns recomputed on write, or omitted columns with server defaults) are left out. A known SQL `NULL` is represented by `None`.
 
