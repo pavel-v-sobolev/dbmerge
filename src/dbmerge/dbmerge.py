@@ -31,7 +31,8 @@ from sqlalchemy import types, dialects, func, schema
 from sqlalchemy.sql.elements import TextClause
 from sqlalchemy.sql.selectable import SelectBase
 
-from . import _source_query
+from . import _dry_run, _source_query
+from ._dry_run import MergeChanges, MergeSchemaPlan
 
 POLARS_TO_SQLALCHEMY_TYPE_MAP = {
     'Int8': BigInteger(),
@@ -220,6 +221,9 @@ class mergeResult:
     # column changes no values. These two fields are that missing signal.
     table_created: bool = False
     added_fields: dict[str, types.TypeEngine] = field(default_factory=dict)
+    dry_run: bool = False
+    schema_plan: MergeSchemaPlan | None = None
+    changes: MergeChanges | None = None
 
 
 @dataclass(frozen=True)
@@ -293,7 +297,9 @@ class DBMerge:
                  lease_handle: LeaseHandle | None = None,
                  use_safe_border: bool = False,
                  *, source_query: str | SelectBase | TextClause | None = None,
-                 con: Engine | Connection | None = None) -> None:
+                 con: Engine | Connection | None = None,
+                 dry_run: bool = False,
+                 returning: Literal['keys', 'rows'] | None = None) -> None:
         """
         Init function prepares the database and internal structures before the merge operation.
         
@@ -386,6 +392,11 @@ class DBMerge:
             commit_all_steps (bool, optional): Default commit_all_steps for exec() (default True). See exec().
             chunk_size (int | None, optional): Default chunk_size for exec() (default None). See exec().
             bulk_load (bool, optional): Default bulk_load for exec() (default True). See exec().
+            dry_run (bool, optional): Stage input and predict target DDL and row changes without
+                writing to the target (default False). This mode cannot be tracked or leased.
+            returning ('keys' | 'rows' | None, optional): Collect merge keys or row images by
+                operation (default None). A preview returns candidates; a real run uses the
+                database's DML RETURNING on PostgreSQL or SQLite 3.35+.
 
         Raises:
             IncorrectParameter: Raised when arguments are not correct, missing, or conflict with each other.
@@ -401,6 +412,16 @@ class DBMerge:
         
 
         engine, con = self._resolve_connectable(engine, con)
+        if not isinstance(dry_run, bool):
+            raise IncorrectParameter('dry_run must be a bool')
+        if returning is not None and (not isinstance(returning, str) or returning not in ('keys', 'rows')):
+            raise IncorrectParameter('returning must be None, "keys" or "rows"')
+        if dry_run and (any(arg is not None for arg in (tracker, lease_options, lease_handle)) or use_safe_border):
+            raise IncorrectParameter('dry_run does not support tracker, leases or use_safe_border')
+        self.dry_run = dry_run
+        self.returning = returning
+        self.schema_plan = MergeSchemaPlan() if dry_run else None
+        self._changes = MergeChanges() if returning is not None else None
         self._borrowed_connection = con is not None
         self._external_transaction = con is not None and con.in_transaction()
         self._merge_savepoint = None
@@ -447,6 +468,10 @@ class DBMerge:
             # The dialect is known only once the engine is known to be an engine at all.
             self.dialect_name = CLICKHOUSE_DIALECT if _is_clickhouse_client(engine) else engine.dialect.name
             dialect_name = self.dialect_name
+            if dry_run and dialect_name not in _dry_run.DRY_RUN_DIALECTS:
+                raise IncorrectParameter(f'dry_run is not supported on {dialect_name}')
+            if not dry_run and returning is not None and dialect_name not in _dry_run.RETURNING_DIALECTS:
+                raise IncorrectParameter(f'returning is not supported on {dialect_name}')
             # The module that does what this dialect needs done differently, None for the generic flow.
             self._dialect_module = _load_dialect_module(dialect_name)
 
@@ -462,6 +487,8 @@ class DBMerge:
 
             self.source_table_name = source_table_name
             self.source_query = _source_query.normalize(source_query) if source_query is not None else None
+            if dry_run:
+                _dry_run.reject_embedded_dml(self.source_query)
             self.source_schema = source_schema
             self.source_table = None
             self.can_create_columns = can_create_columns
@@ -538,6 +565,11 @@ class DBMerge:
                 open_session(self)
             elif not self._borrowed_connection:
                 self.conn = engine.connect()
+            if not dry_run and returning is not None:
+                dialect = self.conn.dialect
+                if (dialect_name == 'sqlite' and dialect.server_version_info < (3, 35, 0)
+                        or not (dialect.insert_returning and dialect.update_returning and dialect.delete_returning)):
+                    raise IncorrectParameter(f'returning is not supported by this {dialect_name} connection')
             # ClickHouse reads its own catalog. Other dialects must reflect in the borrowed
             # session so local objects and uncommitted changes are visible.
             self._reflection_bind = self.conn if self._borrowed_connection else self.engine
@@ -545,7 +577,17 @@ class DBMerge:
 
             if self.schema is not None:
                 self.table_full_name = self.schema+'.'+table_name
-                self._create_schema_if_not_exists(self.schema)
+                if dry_run:
+                    if not self.inspector.has_schema(self.schema):
+                        self.schema_plan.create_schema = self.schema
+                        if dialect_name == 'oracle':
+                            self.schema_plan.blocked_reason = f'Oracle schema "{self.schema}" must already exist'
+                        elif not can_create_schemas:
+                            self.schema_plan.blocked_reason = f'Target schema {self.schema!r} cannot be created (can_create_schemas=False)'
+                        elif self._external_transaction:
+                            self.schema_plan.blocked_reason = 'Cannot create the target schema in an external transaction'
+                else:
+                    self._create_schema_if_not_exists(self.schema)
             else:
                 self.table_full_name = table_name
 
@@ -554,7 +596,7 @@ class DBMerge:
             else:
                 self.source_table_full_name = source_table_name
 
-            if self.temp_schema is not None:
+            if self.temp_schema is not None and not dry_run:
                 self._create_schema_if_not_exists(self.temp_schema)
 
             self.key = key
@@ -596,6 +638,7 @@ class DBMerge:
             self.unique_id=str(uuid.uuid4().hex[:8])
 
             self.table = self._load_table_metadata_from_db(self.table_name,self.schema)
+            self._physical_target = self.table if dry_run else None
             
 
 
@@ -710,37 +753,58 @@ class DBMerge:
                 hook(self)
 
             if self.table is None:
-                if can_create_table:
-                    if self._external_transaction:
+                if can_create_table or dry_run:
+                    if self._external_transaction and not dry_run:
                         raise IncorrectParameter('An external transaction requires an existing target table')
-                    logger.info(f'Table "{self.table_full_name}" does not exist. Creating.')
-                    self._check_given_types()    
-                    if self.source_query is not None:
-                        _source_query.resolve_types(self)
-                    elif self.type_of_data != 'table':
-                        self._detect_missing_data_types()
-                    self._adapt_types_to_dialect()
-                    self._create_table()
-                    # The whole table is new, so its columns are not reported as added ones:
-                    # there was no previous version of the table to add them to.
-                    self.table_created = True
+                    self._prepare_new_types()
+                    if dry_run:
+                        self.table = self._target_definition()
+                        self.schema_plan.create_table = True
+                        self.schema_plan.columns = {c.name: c.type for c in self.table.c}
+                        if not self.schema_plan.blocked_reason:
+                            if not can_create_table:
+                                self.schema_plan.blocked_reason = 'Creating the target table is not allowed (can_create_table=False)'
+                            elif self._external_transaction:
+                                self.schema_plan.blocked_reason = 'Cannot create the target table in an external transaction'
+                    else:
+                        logger.info(f'Table "{self.table_full_name}" does not exist. Creating.')
+                        self._create_table()
+                        self.table_created = True
                 else:
                     raise TableNotFoundError(f"Table not found {self.table_full_name} and can_create_table=False")
             else:
                 if len(self.new_fields)>0:
                     if can_create_columns:
-                        if self._external_transaction:
+                        if self._external_transaction and not dry_run:
                             raise IncorrectParameter('Cannot add target columns in an external transaction')
-                        self._check_given_types()
-                        if self.source_query is not None:
-                            _source_query.resolve_types(self)
-                        elif self.type_of_data != 'table':
-                            self._detect_missing_data_types()
-                        self._adapt_types_to_dialect()
-                        self._create_new_fields()
+                        self._prepare_new_types()
+                        if dry_run:
+                            self.schema_plan.columns = dict(self.new_fields)
+                            self.table = self.table.to_metadata(MetaData())
+                            for name, kind in self.new_fields.items():
+                                self.table.append_column(Column(name, kind))
+                            if self._external_transaction:
+                                names = ', '.join(repr(name) for name in self.new_fields)
+                                self.schema_plan.blocked_reason = (
+                                    'Cannot add target columns in an external transaction: ' + names)
+                        else:
+                            self._create_new_fields()
                     else:
-                        self._remove_new_fields()
+                        if dry_run:
+                            self.schema_plan.skipped_columns = tuple(self.new_fields)
+                            required = {*self.special_fields, self.delete_mark_field}
+                            missing = [repr(name) for name in self.new_fields if name in required]
+                            if missing:
+                                self.schema_plan.blocked_reason = (
+                                    'Required target columns cannot be created (can_create_columns=False): '
+                                    + ', '.join(missing))
+                        if not dry_run or not self.schema_plan.blocked_reason:
+                            self._remove_new_fields()
 
+            if dry_run:
+                self._log_dry_run_schema_plan()
+                if self.schema_plan.blocked_reason:
+                    return
             if self.use_safe_border and (self.merged_on_field not in self.table.c
                                         or not isinstance(self.table.c[self.merged_on_field].type, DateTime)):
                 raise IncorrectParameter('use_safe_border requires an existing timestamp merged_on_field')
@@ -748,7 +812,16 @@ class DBMerge:
             if self.delete_mark_field is not None:
                 self._resolve_delete_mark_values()
 
+            if dry_run and self.temp_schema is not None and not self.inspector.has_schema(self.temp_schema):
+                reason = (f'dry_run requires an existing staging schema: {self.temp_schema!r}; '
+                          'choose an existing temp_schema')
+                logger.info('Dry run for "%s": %s. Staging and candidate counts skipped.',
+                            self.table_full_name, reason)
+                raise IncorrectParameter(reason)
             self._create_temp_table()
+            if dry_run:
+                logger.info('Dry run for "%s": created staging table "%s".',
+                            self.table_full_name, self.temp_table.fullname)
 
 
         except BaseException:
@@ -757,6 +830,26 @@ class DBMerge:
                 self._close()
             raise
 
+
+    def _log_dry_run_schema_plan(self):
+        plan = self.schema_plan
+        actions = []
+        if plan.create_schema is not None:
+            actions.append(f'create schema {plan.create_schema!r}')
+        if plan.columns:
+            columns = ', '.join(f'{name!r} ({kind!r})' for name, kind in plan.columns.items())
+            actions.append(f'create target table with columns: {columns}' if plan.create_table
+                           else f'add target columns: {columns}')
+        elif plan.create_table:
+            actions.append('create target table')
+        logger.info('Dry run for "%s": target DDL plan: %s. No target DDL or DML will be executed.',
+                    self.table_full_name, '; '.join(actions) if actions else 'no target DDL needed')
+        if plan.skipped_columns:
+            logger.info('Dry run for "%s": skipping columns (can_create_columns=False): %s.',
+                        self.table_full_name, ', '.join(repr(name) for name in plan.skipped_columns))
+        if plan.blocked_reason:
+            logger.info('Dry run blocked for "%s": %s. Staging and candidate counts skipped.',
+                        self.table_full_name, plan.blocked_reason)
 
 
     def exec(self, delete_condition: ColumnElement=None, source_condition: ColumnElement=None,
@@ -823,7 +916,9 @@ class DBMerge:
         Returns:
             mergeResult: A dataclass object containing execution statistics (e.g., inserted_row_count, total_time)
                 and the schema changes this merge made to the target table (table_created, added_fields:
-                a {column name: SQLAlchemy type} mapping of the columns that were added).
+                a {column name: SQLAlchemy type} mapping of the columns that were added). In a dry run,
+                counts are predictions and schema_plan describes the proposed DDL. If returning was
+                requested, changes groups row images or keys into inserted, updated and deleted lists.
 
         Raises:
             LeaseBusy: The configured lease could not be acquired, including a wait timeout.
@@ -908,6 +1003,12 @@ class DBMerge:
         self.chunk_size = chunk_size
         
         try:
+            if self.dry_run:
+                for condition in (delete_condition, source_condition, update_condition, insert_condition):
+                    _dry_run.reject_embedded_dml(condition)
+            if self.dry_run and self.schema_plan.blocked_reason:
+                self.total_row_count = 0
+                return self._result()
             if self.use_safe_border:
                 self.safe_border = self.tracker.safe_boundary(self.table_name, schema=self.schema or '')
                 stamp = self.table.c[self.merged_on_field]
@@ -940,10 +1041,33 @@ class DBMerge:
 
     def _exec_steps(self, commit_all_steps: bool) -> mergeResult:
         """Run merge steps without validation or connection cleanup (for dialect retry hooks)."""
+        if self.dry_run:
+            logger.info('Dry run for "%s": loading staging table "%s".',
+                        self.table_full_name, self.temp_table.fullname)
         if self.source_table is None:
             self._insert_data_to_temp()
         else:
             self._insert_source_table_to_temp()
+        if self.dry_run:
+            self.total_row_count = self.conn.scalar(select(func.count()).select_from(self.temp_table))
+            logger.info('Dry run for "%s": staged %s rows (%s); evaluating candidates against the unchanged target.',
+                        self.table_full_name, self.total_row_count, format_ms(self.temp_insert_time))
+            self._update_not_matching_data()
+            self._insert_missing_data()
+            if self.delete_mode == 'delete':
+                self._delete_rows_missing_in_source()
+                delete_msg = f'would delete {self.deleted_row_count} ({format_ms(self.delete_time)})'
+            elif self.delete_mode == 'mark':
+                self._mark_rows_missing_in_source()
+                delete_msg = f'would mark as deleted {self.deleted_row_count} ({format_ms(self.delete_time)})'
+            else:
+                delete_msg = "delete/mark disabled (delete_mode='no')"
+            self.total_time = self.temp_insert_time + self.update_time + self.insert_time + self.delete_time
+            logger.info('Dry run for "%s": would insert %s (%s), would update %s (%s), %s. '
+                        'Total phase time: %s.', self.table_full_name,
+                        self.inserted_row_count, format_ms(self.insert_time),
+                        self.updated_row_count, format_ms(self.update_time), delete_msg, format_ms(self.total_time))
+            return self._result()
         data_msg = f'Temp data: {self.total_row_count} rows ({format_ms(self.temp_insert_time)})'
         if commit_all_steps:
             self.conn.commit()
@@ -977,6 +1101,9 @@ class DBMerge:
         self.total_time = self.temp_insert_time + self.insert_time + self.update_time + self.delete_time
         logger.info(f'Merged data into table "{self.table_full_name}". ' + ', '.join(
             [data_msg, inserted_msg, updated_msg, delete_msg]) + f', Total time: {format_ms(self.total_time)}')
+        return self._result()
+
+    def _result(self):
         return mergeResult(total_row_count=self.total_row_count,
                            inserted_row_count=self.inserted_row_count,
                            updated_row_count=self.updated_row_count,
@@ -987,7 +1114,8 @@ class DBMerge:
                            update_time=self.update_time,
                            delete_time=self.delete_time,
                            table_created=self.table_created,
-                           added_fields=dict(self.added_fields))
+                           added_fields=dict(self.added_fields),
+                           dry_run=self.dry_run, schema_plan=self.schema_plan, changes=self._changes)
 
 
     def __enter__(self):
@@ -1004,6 +1132,9 @@ class DBMerge:
                 savepoint = self._merge_savepoint
                 if savepoint is not None and savepoint.is_active:
                     savepoint.rollback()
+                    if self.dry_run and getattr(self, 'temp_table', None) is not None:
+                        logger.info('Dry run for "%s": rolled back staging table "%s" to the savepoint.',
+                                    self.table_full_name, self.temp_table.fullname)
                 # The staging table was created inside the savepoint; there is no separate DROP.
                 self.temp_table = None
             elif hasattr(self, 'conn'):
@@ -1431,7 +1562,7 @@ class DBMerge:
         for f in self.data_fields:
             if f not in self.new_fields:
                 new_data_fields[f]=self.data_fields[f]
-            else:
+            elif not self.dry_run:
                 logger.warning(f'Skipping field "{f}", because it does not exist in table "{self.table_full_name}"')
 
         for f in self.special_fields:
@@ -1695,13 +1826,22 @@ class DBMerge:
         if self.insert_condition is not None:
             where_clause = and_(where_clause, self.insert_condition)
 
+        if self.dry_run:
+            candidates = select(*[self.temp_table.c[k] for k in self.key]).select_from(
+                self.temp_table.join(self.table, on_clause, isouter=True)).where(where_clause)
+            unknown = {self.merged_on_field, self.inserted_on_field}
+            values = {col.name: None if col.name in unknown else expr
+                      for col, expr in zip(target_fields, source_fields)}
+            self.inserted_row_count = _dry_run.count_and_record_candidates(self, 'inserted', candidates, values)
+            self.insert_time = time.perf_counter() - start_time
+            return
         select_stmt = select(*source_fields).join(self.table, on_clause, isouter=True).where(where_clause)
 
-        insert_stmt = insert(self.table).from_select(target_fields, select_stmt) #.returning(*pk_cols)
+        insert_stmt = insert(self.table).from_select(target_fields, select_stmt)
 
         self.insert_sql = str(insert_stmt)
 
-        self.inserted_row_count = self._execute_dml(insert_stmt)
+        self.inserted_row_count = self._write_target(insert_stmt, 'inserted')
 
         end_time = time.perf_counter()
         self.insert_time = end_time - start_time  
@@ -1717,15 +1857,19 @@ class DBMerge:
             delete_join_conditions.append(self.table.c[c]==self.temp_table.c[c])
         delete_where_clause = and_(*delete_join_conditions)
         
-        if self.delete_condition is None:
-            delete_stmt = delete(self.table).where(not_(exists().where(delete_where_clause)))
-        else:
-            delete_stmt = delete(self.table).where(and_(self.delete_condition,
-                                                        not_(exists().where(delete_where_clause))))
+        where = not_(exists().where(delete_where_clause))
+        if self.delete_condition is not None:
+            where = and_(self.delete_condition, where)
+        if self.dry_run:
+            candidates = select(*[self.table.c[k] for k in self.key]).where(where)
+            self.deleted_row_count = _dry_run.count_and_record_candidates(self, 'deleted', candidates)
+            self.delete_time = time.perf_counter() - start_time
+            return
+        delete_stmt = delete(self.table).where(where)
                 
         self.delete_sql = str(delete_stmt)
 
-        self.deleted_row_count = self._execute_dml(delete_stmt)
+        self.deleted_row_count = self._write_target(delete_stmt, 'deleted')
 
         end_time = time.perf_counter()
         self.delete_time = end_time - start_time  
@@ -1760,19 +1904,27 @@ class DBMerge:
                             mark_field.is_distinct_from(self.delete_mark_deleted_value)]
         if self.delete_condition is not None:
             where_conditions.append(self.delete_condition)
+        if self.dry_run:
+            candidates = select(*[self.table.c[k] for k in self.key]).where(*where_conditions)
+            values = {col.name: (None if col.name == self.merged_on_field else
+                                 value if isinstance(value, ColumnElement) else literal(value, type_=col.type))
+                      for col, value in update_values.items()}
+            self.deleted_row_count = _dry_run.count_and_record_candidates(self, 'deleted', candidates, values)
+            self.delete_time = time.perf_counter() - start_time
+            return
 
         update_stmt = update(self.table).values(update_values).where(and_(*where_conditions))
         
         self.delete_sql = str(update_stmt)
         
-        self.deleted_row_count = self._execute_dml(update_stmt)
+        self.deleted_row_count = self._write_target(update_stmt, 'deleted')
 
         end_time = time.perf_counter()
         self.delete_time = end_time - start_time  
 
 
     def _update_not_matching_data(self):
-        if hook := self._dialect_hook('insert_changed_rows'):
+        if not self.dry_run and (hook := self._dialect_hook('insert_changed_rows')):
             return hook(self)
 
         start_time = time.perf_counter()
@@ -1826,6 +1978,18 @@ class DBMerge:
         if self.update_condition is not None:
             where_clause = and_(where_clause, self.update_condition)
 
+        if self.dry_run:
+            candidates = select(*[self.table.c[k] for k in self.key]).select_from(
+                self.temp_table.join(self.table, on_clause)).where(where_clause)
+            values = {name: self.temp_table.c[name] for name in non_key_cols}
+            if manage_mark_reset:
+                values[self.delete_mark_field] = literal(self.delete_mark_active_value,
+                                                         type_=self.table.c[self.delete_mark_field].type)
+            if self.merged_on_field is not None:
+                values[self.merged_on_field] = None
+            self.updated_row_count = _dry_run.count_and_record_candidates(self, 'updated', candidates, values)
+            self.update_time = time.perf_counter() - start_time
+            return
         select_stmt = select(self.temp_table).join(self.table, on_clause, isouter=False).where(where_clause)
         select_stmt = select_stmt.subquery()
 
@@ -1851,11 +2015,22 @@ class DBMerge:
 
         self.update_sql = str(update_stmt)
 
-        self.updated_row_count = self._execute_dml(update_stmt)
+        self.updated_row_count = self._write_target(update_stmt, 'updated')
         
         end_time = time.perf_counter()
         self.update_time = end_time - start_time  
 
+
+    def _write_target(self, statement, phase) -> int:
+        if self.returning is None:
+            return self._execute_dml(statement)
+        names = self.key if self.returning == 'keys' else [c.name for c in self.table.c]
+        # Consume the result before committing and count the returned rows,
+        # not the driver's rowcount (often unavailable for DML RETURNING).
+        with self.conn.execute(statement.returning(*(self.table.c[name] for name in names))) as result:
+            rows = getattr(self._changes, phase)
+            rows.extend(dict(zip(names, row)) for row in result)
+            return len(rows)
 
     def _execute_dml(self, statement) -> int:
         """Runs an INSERT, UPDATE or DELETE and returns the number of rows it changed."""
@@ -1889,9 +2064,15 @@ class DBMerge:
 
             
     
-    def _create_table(self):
-        if hook := self._dialect_hook('create_table'):
-            return hook(self)
+    def _prepare_new_types(self):
+        self._check_given_types()
+        if self.source_query is not None:
+            _source_query.resolve_types(self)
+        elif self.type_of_data != 'table':
+            self._detect_missing_data_types()
+        self._adapt_types_to_dialect()
+
+    def _target_definition(self):
         # autoincrement=False: the key value always comes from the source data, so the database must
         # not generate it. Left at its default, a single-column integer key is created as
         # AUTO_INCREMENT / SERIAL / IDENTITY - which turns a key of 0 into 1 on MySQL, leaves the
@@ -1902,16 +2083,18 @@ class DBMerge:
 
         special_cols = [Column(c, self.new_fields[c]) for c in self.new_fields if c not in self.data_fields]
 
-        all_cols = cols+special_cols
+        return Table(self.table_name, self.metadata, *cols, *special_cols, schema=self.schema)
 
-        for f in all_cols:
-            key = f in self.key
-            if key:
+    def _create_table(self):
+        if hook := self._dialect_hook('create_table'):
+            return hook(self)
+        self.table = self._target_definition()
+        for f in self.table.c:
+            if f.primary_key:
                 logger.info(f'Table field "{f.name}" - {f.type}, primary key')
             else:
                 logger.info(f'Table field "{f.name}" - {f.type}')
 
-        self.table = Table(self.table_name, self.metadata, *all_cols, schema = self.schema)
         # Created on the merge connection rather than through the engine: with an in-memory SQLite
         # database a second connection is a different database, so the table has to be made here.
         # A schema change is committed on its own, whatever commit_all_steps says, and is kept
@@ -2075,6 +2258,9 @@ class DBMerge:
         if hasattr(self, 'temp_table') and self.temp_table is not None:
             if self._borrowed_connection and (self.conn.closed or self.conn.invalidated):
                 raise IncorrectParameter('Cannot drop staging on a closed or invalidated borrowed connection')
+            if self.dry_run:
+                logger.info('Dry run for "%s": cleaning up staging table "%s".',
+                            self.table_full_name, self.temp_table.fullname)
             if hook := self._dialect_hook('drop_table'):
                 hook(self, self.temp_table)
             # TEMPORARY tables (sqlite/mysql/mariadb) are visible only on the connection

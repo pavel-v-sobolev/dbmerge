@@ -139,6 +139,17 @@ Install `python-oracledb` with `pip install dbmerge[oracle]`. Thin mode was test
 
 ---
 
+## Preview and Returning
+
+| Backend | `dry_run` (counts, keys or rows) | `returning` on a real merge |
+|---|---|---|
+| PostgreSQL | Supported | Supported |
+| SQLite | Supported | SQLite 3.35 or later |
+| MariaDB, MySQL, MS SQL Server, CockroachDB, DuckDB and Oracle | Supported | Not supported |
+| ClickHouse | Not supported | Not supported |
+
+See [preview semantics](DOCUMENTATION.md#previewing-a-merge) and [returned row images](DOCUMENTATION.md#returning-affected-rows). Unsupported modes are refused before target DDL or DML.
+
 ## Geographic Coordinates
 
 The merge CI checks separate numeric latitude and longitude columns on all supported databases. Native GIS functionality offered by a database does not imply that DBMerge can reflect, stage and compare that type.

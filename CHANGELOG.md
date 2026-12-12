@@ -4,6 +4,9 @@ All notable changes to DBMerge. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+### Added
+- `DBMerge(dry_run=True)` stages data and reports proposed target DDL and row counts without changing the target. `returning="keys"` or `"rows"` groups candidate rows by operation in a dry run, or returns actual DML results on PostgreSQL and SQLite 3.35+. See the [feature compatibility table](COMPATIBILITY.md#preview-and-returning).
+
 ## [2.9.2] - 2026-12-10
 
 ### Changed

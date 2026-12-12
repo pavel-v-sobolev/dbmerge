@@ -100,9 +100,6 @@ enable deletion for a partial snapshot without a `delete_condition`.
 | Load PostgreSQL data directly into ClickHouse | [PostgreSQL to ClickHouse](https://github.com/pavel-v-sobolev/dbmerge/blob/main/POSTGRESQL_TO_CLICKHOUSE.md) |
 | Track writes, refresh derived tables, or coordinate workers (**beta**) | [Tracking, marts and leases](https://github.com/pavel-v-sobolev/dbmerge/blob/main/TRACKING_AND_MARTS.md) |
 
-Since 2.9.2, new marts start incremental tracking at the journal's safe
-boundary without loading historical data. Use `mart.run_once(rebuild=True)`
-to backfill explicitly.
 
 ## Key Features
 
@@ -137,6 +134,7 @@ The staging table is loaded in bulk where the driver allows it: `COPY FROM STDIN
 
 ## Before You Run a Merge
 
+- **Preview:** `dry_run=True` reports planned target DDL and row counts without changing the target. Add `returning="keys"` to inspect candidates. See [Previewing a merge](https://github.com/pavel-v-sobolev/dbmerge/blob/main/DOCUMENTATION.md#previewing-a-merge) for supported databases and what the preview can verify.
 - **Deletion scope:** By default, DBMerge keeps target rows missing from the source. With `delete_mode='delete'` or `'mark'` and no `delete_condition`, the source is treated as a complete snapshot. If an empty source is accepted, every target row is deleted or marked.
 - **Column types:** When creating tables or columns automatically, DBMerge uses source types where available and can infer types from sampled values. Specify types explicitly when precision, length, or timezone handling matters.
 - **Commits:** On transactional backends, DBMerge commits each phase separately by default when it manages the transaction. If a later phase fails, earlier commits remain in place.

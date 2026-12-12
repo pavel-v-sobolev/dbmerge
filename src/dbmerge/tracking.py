@@ -359,6 +359,8 @@ class MergeTracker:
         table_name = getattr(merge, "table_name", None)
         if not table_name or not callable(getattr(merge, "exec", None)):
             raise IncorrectParameter("exec_merge() expects a dbmerge instance with table_name and exec()")
+        if getattr(merge, "dry_run", False):
+            raise IncorrectParameter('Cannot track a dry run')
         if getattr(merge, "merge_finished", False):
             raise IncorrectParameter(f'Merge of table "{table_name}" is already finished')
         if getattr(merge, "_external_transaction", False):

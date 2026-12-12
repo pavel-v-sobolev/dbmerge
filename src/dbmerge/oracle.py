@@ -139,7 +139,7 @@ def drop_table(merge, table):
         conn.commit()
 
 
-def _different(left, right):
+def differs(left, right):
     if isinstance(left.type, (Text, CLOB, NCLOB, LargeBinary, BLOB)):
         return or_(func.dbms_lob.compare(left, right) != 0,
                    and_(left.is_(None), right.is_not(None)),
@@ -164,7 +164,7 @@ def insert_changed_rows(merge):
     target, source = merge.table, merge.temp_table
     fields = [f for f in merge.data_fields if f not in merge.key and f not in merge.skip_update_fields]
     join = and_(*(target.c[f] == source.c[f] for f in merge.key))
-    changes = [_different(target.c[f], source.c[f]) for f in fields if f not in merge.skip_compare_fields]
+    changes = [differs(target.c[f], source.c[f]) for f in fields if f not in merge.skip_compare_fields]
     managed_mark = merge.delete_mark_field is not None and not merge.delete_mark_from_data
     if managed_mark:
         changes.append(target.c[merge.delete_mark_field].is_distinct_from(merge.delete_mark_active_value))

@@ -21,7 +21,7 @@ from sqlalchemy.exc import NoSuchModuleError, DBAPIError
 
 from sample_data_in_sqlite import get_data, get_modified_data
 import urllib
-from dbmerge import DBMerge, dbmerge, drop_table_if_exists, format_ms
+from dbmerge import DBMerge, MergeChanges, dbmerge, drop_table_if_exists, format_ms
 from dbmerge.duckdb import read_table as read_duckdb_table
 # Through the module: the constants live only there (the exceptions are in the package root as well).
 from dbmerge.dbmerge import (IncorrectParameter, IncorrectDataError, NoKeyError,
@@ -92,6 +92,7 @@ def test_cockroach_retry_retries_whole_merge_and_resets_statistics(monkeypatch):
             self.created = True
 
     merge = FakeMerge()
+    merge._changes = MergeChanges(inserted=[{'id': 1}], updated=[{'id': 2}], deleted=[{'id': 3}])
     staging_metadata = merge.temp_table.metadata
     monkeypatch.setattr(cockroach_retry, 'MAX_RETRIES', 1)
     monkeypatch.setattr(cockroach_retry.time, 'sleep', lambda _: None)
@@ -101,6 +102,7 @@ def test_cockroach_retry_retries_whole_merge_and_resets_statistics(monkeypatch):
         calls.append(True)
         if len(calls) == 1:
             raise DBAPIError.instance('statement', {}, PgError(), Exception)
+        assert merge._changes == MergeChanges()
         return 'complete'
 
     assert cockroach_retry.execute_merge(merge, run_steps) == 'complete'

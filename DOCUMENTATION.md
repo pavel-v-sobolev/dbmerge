@@ -76,6 +76,8 @@ Supply exactly one input: `data`, `source_table_name`, or `source_query`.
 - **`can_create_columns`** *(bool, optional)*: Defaults to `True`. Allows the module to append missing columns to the target table.
 - **`can_create_schemas`** *(bool, optional)*: Defaults to `True`. Allows the module to automatically create the target schema in the database if it does not exist.
 - **`commit_all_steps`**, **`chunk_size`**, **`bulk_load`**: Constructor defaults for [`exec()`](#execution-exec). For each option, an explicit execution value overrides the constructor; `None` uses the constructor setting. The constructor defaults are `True`, `None` (select the backend/loader default), and `True`, respectively.
+- **`dry_run`** *(bool, keyword-only)*: Defaults to `False`. Report planned target schema changes and count candidate rows without writing to the target. Staging is still created and loaded. See [Previewing a merge](#previewing-a-merge).
+- **`returning`** *(`None` | `'keys'` | `'rows'`, keyword-only)*: Defaults to `None`. Collect affected rows or their merge keys in `result.changes`. In a dry run, these are candidates. See [Returning affected rows](#returning-affected-rows).
 
 #### Using an existing connection
 
@@ -210,6 +212,8 @@ Fields of the returned `mergeResult` (and matching instance attributes):
 - **`delete_time`**: Time taken (in seconds) to perform the `DELETE` or `MARK` step.
 - **`table_created`**: `True` when this merge created the target table. Its columns are **not** listed in `added_fields` — there was no previous version of the table to add them to.
 - **`added_fields`**: A `{column name: SQLAlchemy type}` mapping of the columns this merge added to an already existing target table. The type is the one the column was really created with, after any adjustment made for the target engine — so on MySQL/MariaDB a string of unknown length appears as `LONGTEXT`, not as the generic `String`. The automatically managed columns (`merged_on_field`, `inserted_on_field`, and an auto-managed `delete_mark_field`) are left out — they carry no source data. A delete flag supplied in `data` is a data column and is reported. With `can_create_columns=False` the mapping stays empty: the missing columns are dropped from the merge instead of being created.
+- **`dry_run`**, **`schema_plan`**: Identify preview results and their planned target DDL. `schema_plan` is `None` on a real run.
+- **`changes`**: A `MergeChanges` result with `inserted`, `updated` and `deleted` lists, or `None` if `returning` was not requested.
 
 `table_created` and `added_fields` are known once the context manager is entered, so they can also be read off the `dbmerge` instance before `exec()`.
 
@@ -230,6 +234,44 @@ The executed SQL statements are exposed only on the `dbmerge` instance (not in `
 - **`delete_sql`**: The `DELETE` (or mark) statement of the delete phase, rendered the same way.
 
 ---
+
+## Previewing a merge
+
+```python
+with DBMerge(engine=engine, table_name="Facts", data=data, key=["id"],
+             delete_mode="delete", dry_run=True, returning="keys") as merge:
+    result = merge.exec(delete_condition=merge.table.c.id >= 100)
+    print(result.schema_plan)
+    print(result.inserted_row_count, result.updated_row_count, result.deleted_row_count)
+    print(result.changes.deleted)
+```
+
+A dry run reads and stages the source normally, including `source_condition` and the selected bulk loader. It does not create the target schema or table, add target columns, or write target rows. Staging still requires its usual privileges; if its schema does not exist, point `temp_schema` at an existing one where applicable. Normal staging cleanup applies, including the possibility of leftover regular staging after abrupt process termination. The preview does not use tracking, leases or `use_safe_border`.
+
+`MergeSchemaPlan.create_schema` is the name of the missing target schema (if any). `create_table` indicates a missing target. `columns` maps names to SQLAlchemy types for the whole new table or just the planned additions to an existing one, including managed columns. `skipped_columns` lists columns omitted because `can_create_columns=False`. If an operation is blocked, `blocked_reason` explains why; staging and candidate counts are skipped, so zero counts in that case are not a no-op prediction. `table_created` and `added_fields` report only actual changes and are always empty in a dry run.
+
+The row counts are predictions, not a reservation or a test of target constraints. Each phase reads the unchanged target at the applicable isolation level: an insert guard that reads a row changed by the update phase could behave differently in a real merge. Concurrent changes can also alter the result. A dry run does not execute target triggers or verify write privileges, DDL, or DML constraints against the target. Build SQLAlchemy conditions from the merge's `table`, `temp_table` and `source_table`; raw SQL naming the physical target cannot be redirected to the preview's logical schema. As with ordinary merges, use trusted, side-effect-free SQL for source queries and conditions.
+
+Enable `INFO` on the `dbmerge` logger to see the target DDL plan and any blockers during construction, then staging activity and predicted counts during execution. The summary distinguishes deleting, marking as deleted, and deletion being disabled. These diagnostics do not include row values.
+
+See [feature compatibility](COMPATIBILITY.md#preview-and-returning) for supported backends.
+
+## Returning affected rows
+
+Use `returning="keys"` for dictionaries containing just the merge-key columns (including every component of a composite key), or `returning="rows"` for row images. The lists are not ordered. A successful no-op returns empty lists; the default `returning=None` does not collect rows.
+
+| List | Row image |
+|---|---|
+| `inserted` | After insertion |
+| `updated` | After update, including reactivation of a marked row |
+| `deleted`, `delete_mode="delete"` | Before removal |
+| `deleted`, `delete_mode="mark"` | After marking; rows already marked are omitted |
+
+In a regular PostgreSQL or SQLite merge, the database returns rows from the DML statement itself. This is not a journal of cascades, trigger side effects, or later changes. In particular SQLite does not include subsequent `AFTER` trigger changes in the returned row image. With a caller-owned transaction, the returned rows are not committed until the caller commits. A failed merge raises rather than returning a partial change list, even if earlier phases were committed.
+
+With `dry_run=True`, the same lists describe candidates. Row images combine staged assignments and values from the unchanged target; columns whose values are only known at write time (for example new audit timestamps, generated columns recomputed on write, or omitted columns with server defaults) are left out. A known SQL `NULL` is represented by `None`.
+
+The collected lists are materialized in memory. Prefer `"keys"` for smaller results or `None` for counts only on large merges. `chunk_size` controls staging loads, not the size of `changes`.
 
 ## The Staging Table
 

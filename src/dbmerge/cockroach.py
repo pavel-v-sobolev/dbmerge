@@ -37,6 +37,10 @@ def _reset_statistics(merge):
     merge.insert_time = 0
     merge.update_time = 0
     merge.delete_time = 0
+    if merge._changes is not None:
+        merge._changes.inserted.clear()
+        merge._changes.updated.clear()
+        merge._changes.deleted.clear()
 
 
 def execute_merge(merge, run_steps):
