@@ -4,8 +4,15 @@ All notable changes to DBMerge. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## [2.10.0] - 2026-12-12
+
 ### Added
-- `DBMerge(dry_run=True)` stages data and reports proposed target DDL and row counts without changing the target. `returning="keys"` or `"rows"` groups candidate rows by operation in a dry run, or returns actual DML results on PostgreSQL, SQLite 3.35+, CockroachDB, DuckDB and SQL Server (without enabled DML triggers). See the [feature compatibility table](COMPATIBILITY.md#preview-and-returning).
+- `DBMerge(dry_run=True)` stages input and reports proposed target schema changes and candidate counts without executing target DDL or DML. INFO diagnostics describe planned changes, blockers, staging and counts without logging row values.
+- `returning="keys"` or `"rows"` groups candidate rows by operation in a dry run. A real merge returns actual DML results on PostgreSQL, SQLite 3.35+, CockroachDB, DuckDB and SQL Server (without enabled DML triggers). See the [feature compatibility table](COMPATIBILITY.md#preview-and-returning).
+
+### CI
+- Verify dry-run target immutability by comparing all target rows and columns through a separate connection.
+- Limit Microsoft APT setup to `pyodbc` jobs and retry package setup, not pytest.
 
 ## [2.9.2] - 2026-12-10
 

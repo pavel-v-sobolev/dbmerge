@@ -11,6 +11,8 @@ Version 2.9.0 adds `DBMerge(con=...)` and selective mart rebuilds via `run_once(
 Since 2.9.1, explicit `run_once()` rebuilds no longer queue work. Use `request_rebuild()` to queue a full rebuild.
 Since 2.9.2, new marts initialize their watermark without backfilling. Rebuild explicitly to load historical data.
 
+Since 2.10.0, use `dry_run=True` to preview a merge and `returning="keys"` or `"rows"` to collect candidates or native DML results on supported backends.
+
 Supported: PostgreSQL, MySQL/MariaDB, SQLite, MS SQL Server, CockroachDB, DuckDB, ClickHouse, Oracle ([COMPATIBILITY.md](https://github.com/pavel-v-sobolev/dbmerge/blob/main/COMPATIBILITY.md) lists the drivers and versions). Oracle support has limitations — see [ORACLE.md](https://github.com/pavel-v-sobolev/dbmerge/blob/main/ORACLE.md).
 
 ## Rules for AI coding assistants
