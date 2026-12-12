@@ -13,6 +13,16 @@ from dbmerge import DBMerge, IncorrectParameter, MergeChanges, MergeTracker
 from dbmerge._dry_run import DRY_RUN_DIALECTS, RETURNING_DIALECTS
 
 
+def _target_snapshot(engine, table):
+    # Read the physical table on a separate checkout, with table.* so an
+    # unexpected ALTER is visible as well as inserted, updated or deleted rows.
+    preparer = engine.dialect.identifier_preparer
+    order_by = ', '.join(preparer.quote(col.name) for col in table.primary_key)
+    with engine.connect() as conn:
+        with conn.exec_driver_sql(f'SELECT * FROM {preparer.format_table(table)} ORDER BY {order_by}') as result:
+            return tuple(result.keys()), result.all()
+
+
 @pytest.fixture
 def target(engine_name):
     engine = make_engine(engine_name)
@@ -65,20 +75,20 @@ def test_preview_added_column_and_actual_merge(target):
     data = [dict(shop=1, item=1, amount=9, keep=99, note='new'),
             dict(shop=1, item=3, amount=4, keep=40, note='fresh')]
     kwargs = dict(schema=schema, delete_mode='delete', skip_update_fields=['keep'])
-    with DBMerge(engine, name, data, dry_run=True, returning='rows', **kwargs) as merge:
-        preview = merge.exec(update_condition=merge.table.c.note.is_(None),
-                             delete_condition=(merge.table.c.shop == 1) & merge.table.c.note.is_(None))
+    before = _target_snapshot(engine, table)
+    assert before == (('shop', 'item', 'amount', 'keep'), [(1, 1, 1, 10), (1, 2, 2, 20), (2, 2, 3, 30)])
+    for mode in (None, 'keys', 'rows'):
+        with DBMerge(engine, name, data, dry_run=True, returning=mode, **kwargs) as merge:
+            preview = merge.exec(update_condition=merge.table.c.note.is_(None),
+                                 delete_condition=(merge.table.c.shop == 1) & merge.table.c.note.is_(None))
+        assert (preview.inserted_row_count, preview.updated_row_count, preview.deleted_row_count) == (1, 1, 1)
+        assert _target_snapshot(engine, table) == before
     assert set(preview.schema_plan.columns) == {'note'}
     assert preview.changes == MergeChanges(
         inserted=[dict(shop=1, item=3, amount=4, keep=40, note='fresh')],
         updated=[dict(shop=1, item=1, amount=9, keep=10, note='new')],
         deleted=[dict(shop=1, item=2, amount=2, keep=20, note=None)],
     )
-    with engine.connect() as conn:
-        target_name = engine.dialect.identifier_preparer.format_table(table)
-        with conn.exec_driver_sql(f'SELECT * FROM {target_name} WHERE 1 = 0') as result:
-            assert set(result.keys()) == {'shop', 'item', 'amount', 'keep'}
-        assert conn.execute(select(table.c.amount).order_by(table.c.shop, table.c.item)).scalars().all() == [1, 2, 3]
     returning = 'rows' if engine.dialect.name in RETURNING_DIALECTS else None
     with DBMerge(engine, name, data, returning=returning, **kwargs) as merge:
         actual = merge.exec(update_condition=merge.table.c.note.is_(None),
@@ -93,11 +103,14 @@ def test_preview_mark_and_restore_with_keys(target):
     with DBMerge(engine, name, [dict(id=1, flag=True, version=0), dict(id=2, flag=False, version=0),
                                 dict(id=3, flag=True, version=0)], schema=schema, key=['id']) as merge:
         merge.exec()
+        table = merge.table
+    before = _target_snapshot(engine, table)
     options = dict(schema=schema, delete_mode='mark', delete_mark_field='flag', delete_mark_values={'version': 9})
     for mode in ('keys', 'rows', None):
         with DBMerge(engine, name, [dict(id=1)], dry_run=True, returning=mode, **options) as merge:
             stats = merge.exec()
         assert (stats.inserted_row_count, stats.updated_row_count, stats.deleted_row_count) == (0, 1, 1)
+        assert _target_snapshot(engine, table) == before
         if mode == 'keys':
             assert stats.changes == MergeChanges(updated=[{'id': 1}], deleted=[{'id': 2}])
             keys = stats.changes
