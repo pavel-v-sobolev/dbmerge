@@ -55,20 +55,22 @@ jobs:
         if: matrix.engine == 'mssql'
         run: |
           set -o pipefail
-          # unixodbc-dev supplies headers, not the odbcinst executable needed by msodbcsql18.
-          ubuntu=(-o Dir::Etc::sourcelist=sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
-          sudo apt-get "${ubuntu[@]}" -o Acquire::Retries=3 install -y odbcinst
-          if odbcinst -q -d -n 'ODBC Driver 18 for SQL Server'; then
+          if command -v odbcinst >/dev/null && odbcinst -q -d -n 'ODBC Driver 18 for SQL Server'; then
             exit 0
           fi
+          # APT needs both sources to resolve Ubuntu runtime dependencies such as unixodbc and odbcinst.
+          sources=$(mktemp -d)
+          trap 'rm -rf "$sources"' EXIT
+          chmod 755 "$sources"
+          cp /etc/apt/sources.list.d/ubuntu.sources "$sources/"
           curl --fail --silent --show-error --retry 4 --retry-all-errors --connect-timeout 10 --max-time 30 \
             https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor | sudo tee /usr/share/keyrings/microsoft-prod.gpg > /dev/null
-          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/24.04/prod noble main" | sudo tee /etc/apt/sources.list.d/mssql-release.list
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/24.04/prod noble main" > "$sources/mssql-release.list"
           # APT does not necessarily retry a 403. Retry this setup step, not pytest.
-          repo=(-o Dir::Etc::sourcelist=sources.list.d/mssql-release.list -o Dir::Etc::sourceparts=-)
+          repo=(-o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$sources")
           for delay in 5 15 30 0; do
             if sudo apt-get "${repo[@]}" -o APT::Update::Error-Mode=any update &&
-               sudo ACCEPT_EULA=Y apt-get -o Acquire::Retries=3 install -y msodbcsql18; then
+               sudo ACCEPT_EULA=Y apt-get "${repo[@]}" -o Acquire::Retries=3 install -y msodbcsql18; then
               odbcinst -q -d -n 'ODBC Driver 18 for SQL Server'
               exit $?
             fi
