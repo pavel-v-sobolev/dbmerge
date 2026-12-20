@@ -28,11 +28,6 @@ jobs:
         env:
           # Lets the passwordless "default" user connect from outside the container.
           CLICKHOUSE_SKIP_USER_SETUP: "1"
-        options: >-
-          --health-cmd "clickhouse-client --query 'SELECT 1'"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
         ports:
           - 8123:8123
       # ClickHouse reaches it as postgres:5432 (the service containers share a network), the tests as localhost:5432.
@@ -51,6 +46,10 @@ jobs:
           - 5432:5432
 
     steps:
+      # Some ClickHouse images have no /bin/sh for Docker's shell-form health check.
+      - name: Wait for ClickHouse
+        run: curl --fail --silent --show-error --retry 30 --retry-all-errors --retry-delay 2 --max-time 2 http://127.0.0.1:8123/ping
+
       - uses: actions/checkout@v4
 
       - name: Install uv

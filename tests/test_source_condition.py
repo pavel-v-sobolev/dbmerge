@@ -52,7 +52,8 @@ def test_target_filter_rejected_before_any_insert(tables, monkeypatch, target_co
         execute = Mock()
         monkeypatch.setattr(clickhouse, '_insert', execute)
         merge = SimpleNamespace(source_table=source, temp_table=staging,
-                                data_fields=['id', 'period'], source_condition=target.c.period == 1)
+                                data_fields=['id', 'period'], source_condition=target.c.period == 1,
+                                delete_signal_field=None, _staging_fields=('id', 'period'))
         with pytest.raises(IncorrectParameter, match='source_condition.*FROM'):
             clickhouse.insert_source_table_to_temp(merge)
         execute.assert_not_called()
@@ -115,7 +116,8 @@ def test_clickhouse_valid_filter_stores_and_counts_selected_rows(tables, monkeyp
 
     monkeypatch.setattr(clickhouse, '_insert', execute)
     merge = SimpleNamespace(source_table=source, temp_table=staging, data_fields=['id', 'period'],
-                            source_condition=source.c.period == 1)
+                            source_condition=source.c.period == 1, delete_signal_field=None,
+                            _staging_fields=('id', 'period'))
     clickhouse.insert_source_table_to_temp(merge)
     with engine.connect() as conn:
         assert conn.scalar(select(func.count()).select_from(staging)) == merge.total_row_count == 1
@@ -129,7 +131,8 @@ def test_clickhouse_replacing_source_is_validated_with_final(tables, monkeypatch
     execute = Mock(return_value=(None, 1))
     monkeypatch.setattr(clickhouse, '_insert', execute)
     merge = SimpleNamespace(source_table=source, temp_table=staging, data_fields=['id', 'period'],
-                            source_condition=source.c.period == 1)
+                            source_condition=source.c.period == 1, delete_signal_field=None,
+                            _staging_fields=('id', 'period'))
     clickhouse.insert_source_table_to_temp(merge)
     execute.assert_called_once()
     merge.source_condition = target.c.period == 1
