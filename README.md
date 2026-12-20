@@ -135,10 +135,11 @@ The staging table is loaded in bulk where the driver allows it: `COPY FROM STDIN
 
 ## Before You Run a Merge
 
-- **Preview and returned rows (since 2.10.0):** `dry_run=True` reports planned target DDL and row counts without changing the target. Use `returning="keys"` or `"rows"` to inspect candidates in a dry run or collect actual DML results on supported databases. See [feature compatibility](https://github.com/pavel-v-sobolev/dbmerge/blob/main/COMPATIBILITY.md#preview-and-returning).
+- **Preview and returned rows:** `dry_run=True` reports planned target DDL and row counts without changing the target. Use `returning="keys"` or `"rows"` to inspect candidates in a dry run or collect actual DML results on supported databases. See [feature compatibility](https://github.com/pavel-v-sobolev/dbmerge/blob/main/COMPATIBILITY.md#preview-and-returning).
 - **Deletion scope:** By default, DBMerge keeps target rows missing from the source. With `delete_mode='delete'` or `'mark'` and no `delete_condition`, the source is treated as a complete snapshot. If an empty source is accepted, every target row is deleted or marked.
+- **Explicit deletes (since 2.11.0):** For incremental batches, use `delete_mode='signal'` with `delete_signal_field` to delete only existing keys explicitly flagged in the source. See the [incremental batch recipe](https://github.com/pavel-v-sobolev/dbmerge/blob/main/GUIDES.md#incremental-batch-with-delete-signals).
 - **Column types:** When creating tables or columns automatically, DBMerge uses source types where available and can infer types from sampled values. Specify types explicitly when precision, length, or timezone handling matters.
-- **Commits:** On transactional backends, DBMerge commits each phase separately by default when it manages the transaction. If a later phase fails, earlier commits remain in place.
+- **Commits:** On transactional backends, DBMerge commits each phase separately by default (`commit_all_steps=True`) when it manages the transaction. If a later phase fails, earlier commits remain in place.
 
 See [Before You Run a Merge](https://github.com/pavel-v-sobolev/dbmerge/blob/main/DOCUMENTATION.md#before-you-run-a-merge) for examples and a pre-merge checklist.
 

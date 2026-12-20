@@ -4,8 +4,17 @@ All notable changes to DBMerge. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## [2.11.0] - 2026-12-20
+
 ### Added
 - `delete_mode='signal'` with `delete_signal_field` physically deletes only existing target keys explicitly flagged in the source. Missing keys are untouched, so it works with incremental batches.
+- `dry_run=True` can preview signal-based deletions without modifying the target. See [Incremental batch with delete signals](GUIDES.md#incremental-batch-with-delete-signals).
+
+### Fixed
+- Use half-open interval notation (`[begin, end)`) for default mart rebuild block labels, as documented in 2.9.0.
+
+### CI
+- Run signal-deletion tests across the database matrix and check ClickHouse readiness over HTTP instead of relying on a shell inside the service image.
 
 ## [2.10.0] - 2026-12-12
 

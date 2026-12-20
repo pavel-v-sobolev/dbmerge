@@ -12,6 +12,7 @@ Since 2.9.1, explicit `run_once()` rebuilds no longer queue work. Use `request_r
 Since 2.9.2, new marts initialize their watermark without backfilling. Rebuild explicitly to load historical data.
 
 Since 2.10.0, use `dry_run=True` to preview a merge and `returning="keys"` or `"rows"` to collect candidates or native DML results on supported backends.
+Since 2.11.0, use `delete_mode='signal'` with `delete_signal_field` to delete explicitly flagged keys in incremental batches without deleting keys absent from the source.
 
 Supported: PostgreSQL, MySQL/MariaDB, SQLite, MS SQL Server, CockroachDB, DuckDB, ClickHouse, Oracle ([COMPATIBILITY.md](https://github.com/pavel-v-sobolev/dbmerge/blob/main/COMPATIBILITY.md) lists the drivers and versions). Oracle support has limitations — see [ORACLE.md](https://github.com/pavel-v-sobolev/dbmerge/blob/main/ORACLE.md).
 
