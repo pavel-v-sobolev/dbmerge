@@ -276,11 +276,11 @@ def test_full_restarts_months_and_preserves_changes_progress(concurrent, caplog)
     with interruption, caplog.at_level('INFO', logger='dbmerge'):
         with pytest.raises(RuntimeError, match='interrupted'):
             full_loop.run_if_pending()
-    labels = ['2026-01-01..2026-02-01', '2026-02-01..2026-03-01']
+    labels = ['[2026-01-01, 2026-02-01)', '[2026-02-01, 2026-03-01)']
     with caplog.at_level('INFO', logger='dbmerge'):
         assert full_loop.run_if_pending()
-    assert [message.rsplit(' ', 1)[-1] for message in caplog.messages
-            if 'Rebuild block started' in message] == [f'({label})' for label in labels[:1] + labels]
+    assert [message.split('Rebuild block started ', 1)[1] for message in caplog.messages
+            if 'Rebuild block started ' in message] == labels[:1] + labels
     assert tracker.watermark(changes.destination[1], schema=changes.destination[0]) == before
 
 

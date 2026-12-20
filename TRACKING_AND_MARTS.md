@@ -13,11 +13,13 @@ Use the same journal for source writers and mart workers:
 ```python
 from dbmerge import DBMerge, MergeTracker
 
-with MergeTracker(engine) as tracker:
-    with DBMerge(engine, table_name="orders", data=rows, key=["id"],
-                 tracker=tracker, merged_on_field="merged_on") as merge:
-        result = merge.exec()
-        record = merge.tracking_record
+with (
+    MergeTracker(engine) as tracker,
+    DBMerge(engine, table_name="orders", data=rows, key=["id"],
+            tracker=tracker, merged_on_field="merged_on") as merge,
+):
+    result = merge.exec()
+    record = merge.tracking_record
 ```
 
 `MergeTracker` creates or upgrades `dbmerge_tracking` in its engine. Use a
@@ -140,7 +142,7 @@ half-open: include the beginning and exclude the end.
 In `rebuild(ctx)`, use `for label, begin, end_exclusive in self.iter_rebuild_blocks(ctx):`
 to get the blocks. Implement `rebuild_blocks(ctx)` to supply your
 default `(begin, end_exclusive)` pairs in execution order. Labels contain both ISO
-boundaries, for example `2026-01-10..2026-01-20`, with no block number. Explicit
+boundaries in half-open notation, for example `[2026-01-10, 2026-01-20)`, with no block number. Explicit
 periods bypass the default method and keep caller order. Apply the range to both
 source reads and destination reconciliation,
 then yield the generated label after commit. Custom generators can instead use

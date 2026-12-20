@@ -131,7 +131,7 @@ def test_product_daily_sales_example(caplog):
         request_rebuild(pg, handler.destination, schema=state)
         with caplog.at_level('INFO', logger='dbmerge'):
             assert loop.run_if_pending()
-        assert any('Rebuild block started (2026-11-01..2026-12-01)' in message for message in caplog.messages)
+        assert any('Rebuild block started [2026-11-01, 2026-12-01)' in message for message in caplog.messages)
         assert read() == [(date(2026, 11, 16), 20, 30), (date(2026, 11, 17), 10, 70)]
         before = tracker.watermark(handler.destination[1], schema=destination)
         with patch.object(handler, 'rebuild_blocks', side_effect=AssertionError('unexpected automatic slicing')):

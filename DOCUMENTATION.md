@@ -39,12 +39,14 @@ Supply exactly one input: `data`, `source_table_name`, or `source_query`.
 - **`con`** *(Engine | Connection, optional, keyword-only)*: Alternative to `engine`. Supply exactly one. Use `engine=` for ordinary merges; use [`con=` with an open SQLAlchemy connection](#using-an-existing-connection) when you need a specific session or want to use your own transaction.
 - **`table_name`** *(str)*: The name of the target table where data will be merged.
 - **`data`** *(list[dict] | dict[str, list] | pd.DataFrame | pl.DataFrame | None, optional)*: The source data to merge. Accepts a list of dictionaries (e.g., `[{'col1': 'val1'}, ...]`), a dict of lists (e.g., `{'col1': ['val1', ...], ...}`) or a Pandas/Polars DataFrame. For a list of dictionaries, every row must have the same keys as the first one, and a DataFrame must not have two columns of one name: otherwise the values of a column would be lost, so either raises `IncorrectDataError`. A column the target computes itself (`GENERATED ALWAYS AS …`) can not be written, and raises `IncorrectParameter` when it comes in `data` (on DuckDB the database refuses it itself).
-- **`delete_mode`** *(Literal['no', 'delete', 'mark'], optional)*: Defines how to handle records that exist in the target table but are missing from the source data. 
-  - `'no'` (default): Retain existing target rows (do nothing).
-  - `'delete'`: Hard delete rows from the target table.
-  - `'mark'`: Soft delete rows by setting a flag in `delete_mark_field`.
+- **`delete_mode`** *(Literal['no', 'delete', 'mark', 'signal'], optional)*: Defines when to delete or mark target rows.
+  - `'no'` (default): Do not delete or mark rows by absence.
+  - `'delete'`: Physically delete target rows missing from the source.
+  - `'mark'`: Mark target rows missing from the source in `delete_mark_field`.
+  - `'signal'`: Physically delete only existing rows explicitly flagged in `delete_signal_field`. Target keys absent from the source are untouched.
   
-  > Use `'delete'` or `'mark'` only for a complete snapshot of the intended scope. For a complete slice, pass `delete_condition` to `exec()`. For an incremental batch, leave `delete_mode='no'`.
+  > Use `'delete'` or `'mark'` only for a complete snapshot of the intended scope. For a complete slice, pass `delete_condition` to `exec()`. For an incremental batch, use `'no'` or `'signal'`.
+- **`delete_signal_field`** *(str | None, optional)*: Source-only column, required with `'signal'` and rejected in any other mode. `True` or integer `1` signals deletion; `False`, integer `0`, and `NULL` follow the normal merge path. Invalid values raise an error before target DML. Use a Boolean or integer source column (in pandas, use `boolean` or `Int64` for a nullable flag). The column is not created or written in the target. A signalled row is never inserted or updated, even when its key is unknown or `delete_condition` blocks the deletion. `delete_mark_field` and `use_safe_border` cannot be used with `'signal'`.
 - **`delete_mark_field`** *(str, optional)*: The column used to flag a record as deleted. Must be a **Boolean** or **Integer** column. A row missing from the source is set to `True`/`1`; inserted or resurrected (reappeared) rows are set to `False`/`0`, so a flag DBMerge manages is never `NULL`. If this column is present in the incoming `data`, the supplied value is used as-is, `NULL` included. It must be a column of its own: it cannot be part of `key`, nor the same column as `merged_on_field` or `inserted_on_field`. On MySQL/MariaDB a `BOOLEAN` column is really `TINYINT(1)` and is read back as an integer, so the flag there is `0`/`1` rather than `False`/`True`.
 - **`delete_mark_values`** *(dict[str, Any] | None, optional)*: Extra columns to write when a row is marked as deleted, as `{column name: value}`. Requires `delete_mode='mark'`. Without it, a marked row keeps the values of the last load that still contained it; with it, you can also record something about the marking itself — for example `delete_mark_values={'load_id': 42}` writes `42` into the `load_id` column of every row that disappeared from the source. The columns must exist in the target table. They cannot be part of `key` (that would rewrite the identity of the row being marked), and `delete_mark_field`, `merged_on_field` and `inserted_on_field` are managed automatically and cannot be listed here either.
 - **`merged_on_field`** *(str | None, optional)*: The name of a timestamp column. Automatically updated to the current datetime whenever a row is inserted, updated, or marked as deleted. This column is always managed automatically: if present in the incoming `data`, the supplied values are ignored.
@@ -87,13 +89,14 @@ Supply exactly one input: `data`, `source_table_name`, or `source_query`.
 - **Active transaction when constructing `DBMerge`:** You own the transaction, even if a previous statement opened it implicitly. This mode is supported on **PostgreSQL and SQLite**, without `AUTOCOMMIT`, and requires an existing target. DBMerge does not create target schemas, tables or columns in this mode. It uses a savepoint for its staging and writes, releases it on success, and rolls it back if the merge fails or the context exits without executing. Your outer transaction still needs a commit or rollback. Omit `commit_all_steps` in both the constructor and `exec()`; neither `True` nor `False` applies.
 
 ```python
-with engine.begin() as conn:
-    with DBMerge(con=conn, data=data, table_name="orders", key=["id"]) as merge:
-        result = merge.exec()
-    # Other work using conn here is part of the same transaction.
+with (
+    engine.begin() as conn,
+    DBMerge(con=conn, data=data, table_name="orders", key=["id"]) as merge,
+):
+    result = merge.exec()
 ```
 
-On SQLite, the `sqlite3` driver must also be in an actual transaction. In legacy transaction mode, `conn.begin()` or a `SELECT` alone is not enough. On a fresh connection, call `conn.exec_driver_sql("BEGIN")` before constructing `DBMerge` and commit or roll back on `conn` afterward. Prior DML that already started a SQLite transaction also suffices. Another option on Python 3.12+ is `connect_args={"autocommit": False}` when creating the engine; with that setup, use the `engine.begin()` example above without issuing a second `BEGIN`.
+On SQLite, the `sqlite3` driver must also be in an actual transaction. In legacy transaction mode, `conn.begin()` or a `SELECT` alone is not enough. On a fresh connection, call `conn.exec_driver_sql("BEGIN")` before constructing `DBMerge` and commit or roll back on `conn` afterward. Prior DML that already started a SQLite transaction also suffices. Another option on Python 3.12+ is `connect_args={"autocommit": False}` when creating the engine; with that setup, use the `engine.begin()` example above without issuing a second `BEGIN`. If you need to use `conn` before or after the merge within the same transaction, keep the two `with` blocks separate.
 
 `MergeTracker`, `MartLoop` and `Lease` still take an `Engine`. Do not attach a tracker or lease to a merge in an external transaction, or pass that merge to `tracker.exec_merge()`. To journal it, use `tracker.exec(operation, ...)` with a callback that opens and commits the data transaction before returning. A mart callback likewise must commit before returning or yielding a completed rebuild block.
 
@@ -128,7 +131,7 @@ Call `exec()` once per merge. After execution completes or fails during the merg
 1. Inserts the source data into the temporary staging table.
 2. **Update:** Updates existing rows in the target table where field values differ from the temporary table.
 3. **Insert:** Copies rows from the temporary table to the target table that do not currently exist.
-4. **Delete / Mark (opt-in):** Deletes or marks target rows whose keys are absent from staging, subject to `delete_condition` if supplied.
+4. **Delete / Mark (opt-in):** Deletes or marks target rows whose keys are absent from staging, or deletes explicitly signalled keys in `signal` mode, subject to `delete_condition` if supplied.
 
 Because updates run before deletes, a `UNIQUE` constraint on columns other than the key can stop a valid snapshot. When a value moves to another row while the row that holds it now leaves the source — code `'B'` goes from row 2, which is deleted, to row 1 — the update meets the old row 2 still in place and fails with an `IntegrityError`. Such a change takes two merges, or the constraint has to be checked differently.
 
@@ -264,7 +267,7 @@ Use `returning="keys"` for dictionaries containing just the merge-key columns (i
 |---|---|
 | `inserted` | After insertion |
 | `updated` | After update, including reactivation of a marked row |
-| `deleted`, `delete_mode="delete"` | Before removal |
+| `deleted`, `delete_mode="delete"` or `"signal"` | Before removal |
 | `deleted`, `delete_mode="mark"` | After marking; rows already marked are omitted |
 
 In a regular PostgreSQL, SQLite, CockroachDB, DuckDB or SQL Server merge, rows come from the DML statement itself (`RETURNING`, or `OUTPUT` on SQL Server). This is not a journal of cascades, trigger side effects, or later changes. In particular SQLite does not include subsequent `AFTER` trigger changes in the returned row image. With a caller-owned transaction, the returned rows are not committed until the caller commits. A failed merge raises rather than returning a partial change list, even if earlier phases were committed.
@@ -495,7 +498,7 @@ with DBMerge(data=data, engine=engine, table_name="YourTable") as merge:
 The statistics differ slightly from the other engines:
 
 - `updated_row_count`, `inserted_row_count` and, with `delete_mode='mark'`, `deleted_row_count` are the rows each step actually wrote.
-- With `delete_mode='delete'`, `deleted_row_count` is counted right before the `DELETE`, which reports no count of its own. If other processes write to the table at the same time, it is an estimate.
+- With `delete_mode='delete'` or `'signal'`, `deleted_row_count` is counted right before the `DELETE`, which reports no count of its own. If other processes write to the table at the same time,
 - Changed rows are written by an `INSERT`, so their time is part of `insert_time`, and `update_time` is `0`. `update_sql` holds that `INSERT … SELECT`.
 
 ### Reading the table: FINAL
@@ -506,13 +509,13 @@ The statistics differ slightly from the other engines:
 SELECT * FROM Facts FINAL WHERE Date = '2025-01-01'
 ```
 
-`SETTINGS final = 1` does the same for every table in a query. Rows removed by `delete_mode='delete'` disappear from every read at once.
+`SETTINGS final = 1` does the same for every table in a query. Rows removed by `delete_mode='delete'` or `'signal'` disappear from every read at once.
 
 ### The staging table on ClickHouse
 
 It is a `TEMPORARY` table in the session of the clickhouse-connect client: no other connection sees it, and the server drops it with the session. `temp_schema` is then ignored. It is a regular table in `temp_schema` (which defaults to `schema`) in two cases:
 
-- **`delete_mode='delete'`**: a `DELETE` runs as a mutation, which can not read a temporary table.
+- **`delete_mode='delete'` or `'signal'`**: a `DELETE` runs as a mutation, which can not read a temporary table.
 - **a client without a session**, created with `autogenerate_session_id=False` (for example to share it between threads): a temporary table would be gone right after it was created.
 
 A regular staging table can be left over by a process killed mid-merge; its name tells how old it is — see [The Staging Table](#the-staging-table).
@@ -560,7 +563,7 @@ The default `delete_mode='no'` keeps missing rows. With `'delete'` or `'mark'` a
 - An accepted **empty** source deletes or marks every target row.
 - A source covering only part of the table (one shop, one month, one partition) also deletes or marks target rows outside that slice.
 
-For a complete snapshot of one slice, scope the deletion to that slice. For a batch of changes that does not contain every row in its slice, leave deletion disabled:
+For a complete snapshot of one slice, scope the deletion to that slice. For a batch of changes, keep `delete_mode='no'` unless the batch carries explicit delete signals; in that case use [`delete_mode='signal'`](GUIDES.md#incremental-batch-with-delete-signals).
 
 ```python
 with DBMerge(data=january_data, engine=engine, table_name="Facts", delete_mode='delete') as merge:
@@ -632,7 +635,7 @@ A failure before the data commit rolls back the transactional data changes, not 
 ### Checklist before a production merge
 
 1. The key columns have a primary key or unique index in the target table.
-2. Deletion or marking is enabled only for a complete snapshot of the target or of a slice scoped by `delete_condition`. For a batch of changes, keep `delete_mode='no'`.
+2. Deletion or marking **by absence** is enabled only for a complete snapshot of the target or of a slice scoped by `delete_condition`. For a batch of changes, use `'no'` or explicit `'signal'` mode.
 3. `data_types` is explicit for every decimal, float, datetime and string column — or the schema is pre-created with `can_create_table=False` and `can_create_columns=False`.
 4. `commit_all_steps` is chosen deliberately for the size of the dataset — remembering that it never covers schema changes.
 5. The merge is safe to re-run, so a partial failure can be resolved by repeating it.

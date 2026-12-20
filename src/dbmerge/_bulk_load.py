@@ -90,7 +90,7 @@ def _duckdb_from_arrow(merge: DBMerge):
     start_time = time.perf_counter()
     connection = merge.conn.connection.dbapi_connection   # duckdb_engine's wrapper of the DuckDB connection
     preparer = merge.conn.dialect.identifier_preparer
-    fields = list(merge.data_fields)
+    fields = list(merge._staging_fields)
     columns = ', '.join(preparer.quote(f) for f in fields)
     staging = preparer.format_table(merge.temp_table)
     processors = _json_processors(merge)
@@ -132,7 +132,7 @@ def _postgres_copy(merge: DBMerge):
     # COPY is sent directly, without SQLAlchemy's format/pyformat parameter pass. In particular,
     # percent signs in identifiers must not be doubled, even on a driver whose INSERTs require it.
     preparer = PGDialect(paramstyle='named').identifier_preparer
-    fields = list(merge.data_fields)
+    fields = list(merge._staging_fields)
     sql = (f'COPY {preparer.format_table(merge.temp_table)} ({", ".join(preparer.quote(f) for f in fields)}) '
            f'FROM STDIN WITH (FORMAT csv)')
 
@@ -279,7 +279,7 @@ def _mssql_python_bulkcopy(merge: DBMerge):
     from ._chunks import arrow_table, python_columns
 
     start_time = time.perf_counter()
-    fields = list(merge.data_fields)
+    fields = list(merge._staging_fields)
     staging = merge.conn.dialect.identifier_preparer.format_table(merge.temp_table)
     processors = _json_processors(merge)
     use_arrow = _has_pyarrow()
@@ -346,7 +346,7 @@ def _pyodbc_fast_executemany(merge: DBMerge):
 
     start_time = time.perf_counter()
     preparer = merge.conn.dialect.identifier_preparer
-    fields = list(merge.data_fields)
+    fields = list(merge._staging_fields)
     sql = (f'INSERT INTO {preparer.format_table(merge.temp_table)} ({", ".join(preparer.quote(f) for f in fields)}) '
            f'VALUES ({", ".join("?" * len(fields))})')
 
@@ -393,7 +393,7 @@ def _oracle_executemany(merge: DBMerge):
     dialect = merge.conn.dialect
     dbapi = dialect.loaded_dbapi
     preparer = dialect.identifier_preparer
-    fields = list(merge.data_fields)
+    fields = list(merge._staging_fields)
     placeholders = ', '.join(':' + str(i + 1) for i in range(len(fields)))
     sql = (f'INSERT INTO {preparer.format_table(merge.temp_table)} '
            f'({", ".join(preparer.quote(f) for f in fields)}) VALUES ({placeholders})')

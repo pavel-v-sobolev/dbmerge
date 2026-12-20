@@ -60,7 +60,7 @@ See [PostgreSQL to ClickHouse](POSTGRESQL_TO_CLICKHOUSE.md) for the complete set
 
 The staging table is used for bulk loading and comparison with the target. It is normally temporary and visible only in the ClickHouse session; `temp_schema` does not apply in that case.
 
-> **Note:** Staging is a regular table with `delete_mode="delete"` or a client without a session. It may remain if cleanup cannot run.
+> **Note:** Staging is a regular table with `delete_mode="delete"` or `"signal"`, or with a client without a session. It may remain if cleanup cannot run.
 
 Python data loads in batches: Arrow when available, or the native client when pyarrow is absent or staging contains `Point`. SQL sources load with `INSERT … SELECT`; for a custom query over `ReplacingMergeTree`, add `FINAL` explicitly if it should read only current versions.
 

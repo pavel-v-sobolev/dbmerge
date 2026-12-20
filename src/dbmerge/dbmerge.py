@@ -31,7 +31,7 @@ from sqlalchemy import types, dialects, func, schema
 from sqlalchemy.sql.elements import TextClause
 from sqlalchemy.sql.selectable import SelectBase
 
-from . import _dry_run, _source_query
+from . import _delete_signal, _dry_run, _source_query
 from ._dry_run import MergeChanges, MergeSchemaPlan
 
 POLARS_TO_SQLALCHEMY_TYPE_MAP = {
@@ -273,7 +273,7 @@ class DBMerge:
                  engine: Engine | None = None,
                  table_name: str | None = None,
                  data: list[dict[str,Any]] | dict[str,list] | PandasDataFrame | PolarsDataFrame | None = None,
-                 delete_mode: Literal['no', 'delete', 'mark']='no',
+                 delete_mode: Literal['no', 'delete', 'mark', 'signal']='no',
                  delete_mark_field: str | None = None,
                  delete_mark_values: dict[str,Any] | None = None,
                  merged_on_field: str | None = None,
@@ -299,7 +299,8 @@ class DBMerge:
                  *, source_query: str | SelectBase | TextClause | None = None,
                  con: Engine | Connection | None = None,
                  dry_run: bool = False,
-                 returning: Literal['keys', 'rows'] | None = None) -> None:
+                 returning: Literal['keys', 'rows'] | None = None,
+                 delete_signal_field: str | None = None) -> None:
         """
         Init function prepares the database and internal structures before the merge operation.
         
@@ -338,13 +339,17 @@ class DBMerge:
             data (list[dict] | dict[str,list] | pd.DataFrame | pl.DataFrame | None, optional): The source data to merge. Accepts a list of dictionaries (e.g. [{'col1': 'val1'}, ...]), a dict of lists (e.g. {'col1': ['val1', ...], ...}) or a Pandas/Polars DataFrame.
                 For a list of dictionaries, every row must have the same keys as the first one, and a DataFrame must not have two
                 columns of one name: otherwise the values of a column would be lost, so either raises IncorrectDataError.
-            delete_mode (Literal['no', 'delete', 'mark'], optional): Defines how to handle records that exist in the target table but are missing from the source data.
+            delete_mode (Literal['no', 'delete', 'mark', 'signal'], optional): Defines when to delete or mark target rows.
                 - 'no' (default): Retain existing target rows.
                 - 'delete': Hard delete rows from the target table.
                 - 'mark': Soft delete rows by setting a flag in `delete_mark_field`.
+                - 'signal': Physically delete existing rows whose incoming key carries a delete signal. Missing keys are untouched.
                 Use 'delete' or 'mark' only when the source is complete for the intended scope.
                 For a complete slice, pass delete_condition to exec(); for a batch of changes,
-                keep 'no'. An accepted empty source affects all rows in the deletion scope.
+                use 'no' or 'signal'. An empty snapshot in 'delete' or 'mark' affects all rows in the deletion scope.
+            delete_signal_field (str | None, optional): Required in 'signal' mode and prohibited otherwise.
+                This source-only column accepts True/1 to delete and False/0/NULL for normal merge.
+                Signalled rows never enter the update or insert phases. Cannot be combined with delete_mark_field.
             delete_mark_field (str, optional): The column used to flag a record as deleted. Must be a Boolean or Integer column.
                 A row missing from the source is set to True/1; inserted or resurrected (reappeared) rows are set to False/0.
                 If this column is present in the incoming data, the supplied value is used as-is.
@@ -427,7 +432,7 @@ class DBMerge:
         self._merge_savepoint = None
         self._validate_init_params(
             engine=engine, con=con, table_name=table_name, data=data,
-            delete_mode=delete_mode, delete_mark_field=delete_mark_field,
+            delete_mode=delete_mode, delete_mark_field=delete_mark_field, delete_signal_field=delete_signal_field,
             delete_mark_values=delete_mark_values,
             merged_on_field=merged_on_field, inserted_on_field=inserted_on_field,
             skip_update_fields=skip_update_fields, skip_compare_fields=skip_compare_fields,
@@ -481,6 +486,7 @@ class DBMerge:
             self.merge_finished = False
             # Set early: a dialect module may pick the kind of staging table by it when it connects.
             self.delete_mode = delete_mode
+            self.delete_signal_field = delete_signal_field
 
             self.schema = schema
             self.temp_schema = temp_schema
@@ -743,6 +749,8 @@ class DBMerge:
                 raise IncorrectDataError(f'Input "data" should be pandas/polars DataFrame, '
                                          f'list of dicts or dict of lists')
 
+            if self.delete_signal_field is not None:
+                _delete_signal.prepare_source(self)
             self._check_existing_and_new_fields()
 
             # delete_mark_field may be supplied in the incoming data; if so we honor that value
@@ -868,7 +876,7 @@ class DBMerge:
         1) Inserts the source data into the temporary staging table.
         2) Update: Updates existing rows in the target table where field values differ from the temporary table.
         3) Insert: Copies rows from the temporary table to the target table that do not currently exist.
-        4) Delete / Mark (opt-in): Deletes or marks target rows whose keys are absent from staging, within the deletion scope.
+        4) Delete / Mark (opt-in): Deletes or marks missing keys, or deletes signalled keys, within the deletion scope.
 
         If your data comes in portions (e.g., monthly snapshots), you can set a delete_condition argument 
         to restrict the deletion scope so that it only affects the relevant timeframe.
@@ -979,7 +987,7 @@ class DBMerge:
         if delete_condition is not None:
             if not isinstance(delete_condition,ColumnElement):
                 raise IncorrectParameter('delete_condition argument should be sqlalchemy logical expression (ColumnElement type)')
-            if self.delete_mode not in ['delete', 'mark']:
+            if self.delete_mode == 'no':
                 logger.warning(f"""delete_condition is assigned, but delete_mode='{self.delete_mode}'. """
                                 """delete_condition will be ignored.""")
             
@@ -1051,14 +1059,16 @@ class DBMerge:
             self._insert_data_to_temp()
         else:
             self._insert_source_table_to_temp()
+            if self.delete_signal_field is not None:
+                self._validate_staged_delete_signals()
         if self.dry_run:
             self.total_row_count = self.conn.scalar(select(func.count()).select_from(self.temp_table))
             logger.info('Dry run for "%s": staged %s rows (%s); evaluating candidates against the unchanged target.',
                         self.table_full_name, self.total_row_count, format_ms(self.temp_insert_time))
             self._update_not_matching_data()
             self._insert_missing_data()
-            if self.delete_mode == 'delete':
-                self._delete_rows_missing_in_source()
+            if self.delete_mode in ('delete', 'signal'):
+                self._delete_rows()
                 delete_msg = f'would delete {self.deleted_row_count} ({format_ms(self.delete_time)})'
             elif self.delete_mode == 'mark':
                 self._mark_rows_missing_in_source()
@@ -1088,8 +1098,8 @@ class DBMerge:
             self.conn.commit()
 
         self._prepare_write()
-        if self.delete_mode == 'delete':
-            self._delete_rows_missing_in_source()
+        if self.delete_mode in ('delete', 'signal'):
+            self._delete_rows()
             delete_msg = f'Deleted: {self.deleted_row_count} rows ({format_ms(self.delete_time)})'
         elif self.delete_mode == 'mark':
             self._mark_rows_missing_in_source()
@@ -1655,7 +1665,7 @@ class DBMerge:
         if commit_all_steps is not None:
             raise IncorrectParameter('commit_all_steps is not supported in an external transaction')
 
-    def _validate_init_params(self, engine, con, table_name, data, delete_mode, delete_mark_field,
+    def _validate_init_params(self, engine, con, table_name, data, delete_mode, delete_mark_field, delete_signal_field,
                               delete_mark_values, merged_on_field, inserted_on_field,
                               skip_update_fields, skip_compare_fields, key,
                               data_types, schema, temp_schema, source_table_name, source_schema, source_query,
@@ -1680,8 +1690,18 @@ class DBMerge:
         if not isinstance(table_name, str) or table_name.strip() == '':
             raise IncorrectParameter(f'"table_name" must be a non-empty string, got {table_name!r}.')
 
-        if delete_mode not in ('no', 'delete', 'mark'):
-            raise IncorrectParameter(f'''"delete_mode" must be one of 'no', 'delete', 'mark', got {delete_mode!r}.''')
+        if delete_mode not in ('no', 'delete', 'mark', 'signal'):
+            raise IncorrectParameter(f'''"delete_mode" must be one of 'no', 'delete', 'mark', 'signal', got {delete_mode!r}.''')
+        if delete_mode == 'signal':
+            if not isinstance(delete_signal_field, str) or not delete_signal_field.strip():
+                raise IncorrectParameter("delete_mode='signal' requires a non-empty delete_signal_field name.")
+            if delete_mark_field is not None:
+                raise IncorrectParameter("delete_mark_field cannot be used with delete_mode='signal': "
+                                         'signal mode physically deletes rows and does not mark them.')
+            if delete_signal_field in (merged_on_field, inserted_on_field):
+                raise IncorrectParameter('delete_signal_field cannot also be an audit timestamp field.')
+        elif delete_signal_field is not None:
+            raise IncorrectParameter("delete_signal_field can only be used with delete_mode='signal'.")
 
         # scalar string-or-None parameters
         for name, value in (('delete_mark_field', delete_mark_field),
@@ -1779,7 +1799,9 @@ class DBMerge:
             raise NoKeyError("No primary key: provide 'key' argument or set primary key in DB")
         else:
             for c in self.key:
-                if c in self.special_fields:
+                if c == self.delete_signal_field:
+                    raise NoKeyError(f'Key field "{c}" cannot be used as the delete_signal_field.')
+                elif c in self.special_fields:
                     raise NoKeyError(f'Key field "{c}" is a special field, which can not be used in the primary key.')
                 elif c == self.delete_mark_field:
                     # The mark phase would run "UPDATE ... SET <key column> = <deleted value>",
@@ -1822,6 +1844,8 @@ class DBMerge:
 
         # A source row is "missing" when the outer-joined target row is absent (its PK is NULL).
         where_clause = first_pk_col.is_(None)
+        if self.delete_signal_field is not None:
+            where_clause = and_(where_clause, self._without_delete_signal(self.temp_table))
 
         # Optional caller-supplied guard: a missing source row is inserted only when it also
         # satisfies insert_condition. Reference merge.temp_table (and, for target lookups, a
@@ -1850,8 +1874,8 @@ class DBMerge:
         self.insert_time = end_time - start_time  
 
 
-    def _delete_rows_missing_in_source(self):
-        if hook := self._dialect_hook('delete_rows_missing_in_source'):
+    def _delete_rows(self):
+        if hook := self._dialect_hook('delete_rows'):
             return hook(self)
 
         start_time = time.perf_counter()
@@ -1860,7 +1884,10 @@ class DBMerge:
             delete_join_conditions.append(self.table.c[c]==self.temp_table.c[c])
         delete_where_clause = and_(*delete_join_conditions)
         
-        where = not_(exists().where(delete_where_clause))
+        if self.delete_signal_field is None:
+            where = not_(exists().where(delete_where_clause))
+        else:
+            where = exists().where(delete_where_clause, self._with_delete_signal(self.temp_table))
         if self.delete_condition is not None:
             where = and_(self.delete_condition, where)
         if self.dry_run:
@@ -1974,6 +2001,8 @@ class DBMerge:
             return
 
         where_clause = or_(*where_conditions)
+        if self.delete_signal_field is not None:
+            where_clause = and_(where_clause, self._without_delete_signal(self.temp_table))
 
         # Optional caller-supplied guard: a target row is updated only when it also satisfies
         # update_condition (e.g. a version guard that keeps the newest write). Rows that fail the
@@ -2154,8 +2183,7 @@ class DBMerge:
 
         # autoincrement=False for the same reason as in _create_table: the staging table is loaded
         # with the key values of the source, never with generated ones.
-        cols = [Column(c.name, c.type, primary_key = c.name in self.key, autoincrement=False)
-                for c in self.table.c]
+        cols = self._staging_columns()
 
         # As everywhere else, the schema change is kept alone in its own transaction.
         if not self._external_transaction:
@@ -2187,6 +2215,40 @@ class DBMerge:
 
         if not self._external_transaction:
             self.conn.commit()
+
+
+    def _staging_columns(self):
+        columns = [Column(c.name, c.type, primary_key=c.name in self.key, autoincrement=False)
+                   for c in self.table.c if c.name != self.delete_signal_field]
+        if self.delete_signal_field is not None:
+            columns.append(_delete_signal.staging_column(self.delete_signal_field))
+        return columns
+
+
+    @property
+    def _staging_fields(self):
+        if self.delete_signal_field is None:
+            return tuple(self.data_fields)
+        return (*self.data_fields, self.delete_signal_field)
+
+
+    def _with_delete_signal(self, staging):
+        return staging.c[self.delete_signal_field] == 1
+
+
+    def _without_delete_signal(self, staging):
+        return staging.c[self.delete_signal_field] == 0
+
+
+    def _validate_staged_delete_signals(self):
+        signal = self.temp_table.c[self.delete_signal_field]
+        invalid = select(signal).where(signal == _delete_signal.INVALID).limit(1)
+        if hook := self._dialect_hook('staged_delete_signal_is_invalid'):
+            found = hook(self, invalid)
+        else:
+            found = self.conn.scalar(invalid) is not None
+        if found:
+            raise _delete_signal.invalid_value(self.delete_signal_field)
 
 
     def _insert_data_to_temp(self):
@@ -2231,6 +2293,10 @@ class DBMerge:
         else:
             return
 
+        if self.delete_signal_field is not None:
+            name = self.delete_signal_field
+            signals = _delete_signal.python_values(self, begin, end)
+            data_slice = [dict(row, **{name: value}) for row, value in zip(data_slice, signals)]
         self.conn.execute(insert(self.temp_table), data_slice)
         
     def _insert_source_table_to_temp(self):
@@ -2239,11 +2305,11 @@ class DBMerge:
 
         start_time = time.perf_counter()
 
-        target_fields = [self.temp_table.c[f] for f in self.data_fields]
+        target_fields = [self.temp_table.c[f] for f in self._staging_fields]
         if self.source_query is not None:
             select_stmt = _source_query.select_rows(self)
         else:
-            select_stmt = select(*[self.source_table.c[f] for f in self.data_fields])
+            select_stmt = select(*_delete_signal.source_projection(self, self.source_table.c))
             if self.source_condition is not None:
                 select_stmt = select_stmt.where(self.source_condition)
             from ._source_select import validate_source_select

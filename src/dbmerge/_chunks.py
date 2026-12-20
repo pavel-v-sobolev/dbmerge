@@ -12,6 +12,8 @@ import uuid
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from ._delete_signal import python_values as delete_signal_values
+
 if TYPE_CHECKING:
     from .dbmerge import DBMerge
 
@@ -30,7 +32,7 @@ def arrow_table(merge: DBMerge, begin, end, nested_as_json=(), processors=None, 
 
     processors = processors or {}
     wall_clock = wall_clock or {}
-    fields = list(merge.data_fields)
+    fields = list(merge._staging_fields)
 
     if merge.type_of_data in ('list of dict', 'dict of list'):
         columns = python_columns(merge, begin, end, nested_as_json, processors, wall_clock)
@@ -49,7 +51,9 @@ def arrow_table(merge: DBMerge, begin, end, nested_as_json=(), processors=None, 
                 frame = frame.assign(**{f: _wall_clock_values(frame[f].tolist(), zone)})
         converted = {}
         for f in fields:
-            if frame[f].dtype == object or f in processors:
+            if f == merge.delete_signal_field:
+                converted[f] = delete_signal_values(merge, begin, end)
+            elif frame[f].dtype == object or f in processors:
                 values = _converted_values(frame[f].tolist(), f in nested_as_json, processors.get(f))
                 if values is not None:
                     converted[f] = values
@@ -69,7 +73,9 @@ def arrow_table(merge: DBMerge, begin, end, nested_as_json=(), processors=None, 
             frame = frame.with_columns(pl.col(f).dt.convert_time_zone(zone).dt.replace_time_zone(None))
     converted = []
     for f in fields:
-        if frame.schema[f].is_nested() or frame.schema[f] == pl.Object or f in processors:
+        if f == merge.delete_signal_field:
+            converted.append(pl.Series(f, delete_signal_values(merge, begin, end), dtype=pl.Int16))
+        elif frame.schema[f].is_nested() or frame.schema[f] == pl.Object or f in processors:
             values = _converted_values(frame[f].to_list(), f in nested_as_json, processors.get(f))
             if values is not None:
                 converted.append(pl.Series(f, values, dtype=pl.String))
@@ -112,7 +118,7 @@ def python_columns(merge: DBMerge, begin, end, nested_as_json=(), processors=Non
     """
     processors = processors or {}
     wall_clock = wall_clock or {}
-    fields = list(merge.data_fields)
+    fields = list(merge._staging_fields)
     data = merge.data
 
     if merge.type_of_data == 'list of dict':
@@ -138,6 +144,8 @@ def python_columns(merge: DBMerge, begin, end, nested_as_json=(), processors=Non
         frame = data.slice(begin, end - begin)
         columns = {f: frame[f].to_list() for f in fields}
 
+    if merge.delete_signal_field is not None:
+        columns[merge.delete_signal_field] = delete_signal_values(merge, begin, end)
     for f, zone in wall_clock.items():
         columns[f] = _wall_clock_values(columns[f], zone)
     for f in fields:

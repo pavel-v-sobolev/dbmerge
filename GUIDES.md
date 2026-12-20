@@ -5,6 +5,7 @@ Choose the merge mode based on what a missing row means in your input:
 | Your input contains… | Use… |
 |---|---|
 | Only new and changed rows | `delete_mode='no'` (the default). Missing rows stay as they are. See the [quick start](README.md#quick-start-example). |
+| New and changed rows plus explicit delete flags | [`delete_mode='signal'`](#incremental-batch-with-delete-signals) |
 | Every row that should exist in the target | [Full snapshot](#full-snapshot) |
 | Every row that should exist within one snapshot (e.g. month or shop) | [Scoped snapshot](#scoped-snapshot) |
 
@@ -34,6 +35,23 @@ with DBMerge(engine, "products", data=snapshot, key=["id"], delete_mode="delete"
 To keep the old rows but flag them, use `delete_mode='mark'` with `delete_mark_field='is_deleted'` instead. Filter marked rows out in readers that should see only active products.
 
 Confirm that the export completed and contains the full catalog before enabling deletion or marking. An empty snapshot that reaches the merge can remove or mark every row; a failed export must not be treated as an intentionally empty catalog.
+
+## Incremental batch with delete signals
+
+Use `signal` when a batch explicitly tells you which keys to delete. Unlike a snapshot, a batch may omit any number of unchanged keys without deleting them.
+
+```python
+changes = [
+    {"id": 42, "name": None, "to_delete": True},
+    {"id": 43, "name": "New name", "to_delete": False},
+]
+
+with DBMerge(engine, "products", data=changes, key=["id"],
+             delete_mode="signal", delete_signal_field="to_delete") as merge:
+    result = merge.exec()
+```
+
+This deletes product `42` if it exists, merges product `43` normally, and leaves other keys untouched. `to_delete` stays in staging. To store a business flag such as `is_deleted` instead, pass it as an ordinary data column with `delete_mode='no'`.
 
 ## Scoped snapshot
 

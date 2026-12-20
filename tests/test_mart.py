@@ -1303,7 +1303,7 @@ def test_handler_run_once_rebuild_without_source_changes(engine, tracker, separa
             tracking_engine.dispose()
 
 
-def test_handler_rebuild_periods_retry_is_local_and_restarts_from_first_block(engine, tracker):
+def test_handler_rebuild_periods_retry_is_local_and_restarts_from_first_block(engine, tracker, caplog):
     from datetime import date
 
     periods = ((date(2026, 2, 1), date(2026, 2, 3)), (date(2026, 1, 1), date(2026, 1, 2)))
@@ -1326,13 +1326,18 @@ def test_handler_rebuild_periods_retry_is_local_and_restarts_from_first_block(en
                     raise RuntimeError('interrupted')
 
     mart = PeriodMart(engine, tracker=tracker)
-    with pytest.raises(RuntimeError, match='interrupted'):
+    with caplog.at_level('INFO', logger='dbmerge'), pytest.raises(RuntimeError, match='interrupted'):
         mart.run_once(rebuild_periods=iter(periods))
     assert not rebuild_requested(engine, mart.destination, schema=tracker.schema)
     assert tracker.watermark('period_mart') is None
-    assert mart.run_once(rebuild_periods=periods)
-    assert seen == [(f'{begin.isoformat()}..{end.isoformat()}', begin, end)
-                    for begin, end in (periods[0], *periods)]
+    with caplog.at_level('INFO', logger='dbmerge'):
+        assert mart.run_once(rebuild_periods=periods)
+    labels = ['[2026-02-01, 2026-02-03)', '[2026-01-01, 2026-01-02)']
+    assert seen == [(label, begin, end)
+                    for label, (begin, end) in zip(labels[:1] + labels, (periods[0], *periods))]
+    prefix = 'Mart period_mart: Rebuild block started '
+    assert [message for message in caplog.messages if message.startswith(prefix)] == [
+        prefix + label for label in labels[:1] + labels]
     assert tracker.watermark('period_mart') is None
     assert not rebuild_requested(engine, 'period_mart', schema=tracker.schema)
 

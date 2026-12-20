@@ -20,7 +20,7 @@ Supported: PostgreSQL, MySQL/MariaDB, SQLite, MS SQL Server, CockroachDB, DuckDB
 1. **Check the installed DBMerge version** before using new options. Use the compatibility matrix for driver and backend limitations.
 2. **Always use a context manager:** `with DBMerge(...) as merge:` and call `merge.exec()` inside it. `exec()` may be called only once per instance.
 3. **Never enable deletion implicitly.** `delete_mode` defaults to `'no'`. Only pass `'delete'`/`'mark'` when the user explicitly wants missing rows removed — and then see rule 4.
-4. **Delete only from a complete snapshot.** A complete slice needs a matching target `delete_condition`; a batch of changes should keep `delete_mode='no'`. An accepted empty snapshot affects every target row in scope.
+4. **Delete by absence only from a complete snapshot.** A complete slice needs a matching target `delete_condition`. For a batch of changes, use `delete_mode='no'`, or `'signal'` only if the batch explicitly flags keys to delete. An accepted empty snapshot affects every target row in scope in `'delete'` or `'mark'` mode.
 5. **Pass `data_types` when the exact column type matters** and `dbmerge` may create the table or column. Auto-detection infers a type from a sample value, so it cannot know the precision and scale of a decimal, the length of a string, or your timezone policy. A type given in `data_types` is never second-guessed, even if the engine then refuses to create the column from it.
 6. **`key` must be non-null and unique**, and should be backed by a primary key or unique index in the target table.
 7. Conditions (`delete_condition`, `update_condition`, `insert_condition`, `source_condition`) must be SQLAlchemy expressions built on `merge.table.c`, `merge.temp_table.c` or `merge.source_table.c` — never strings.
@@ -38,7 +38,8 @@ Supported: PostgreSQL, MySQL/MariaDB, SQLite, MS SQL Server, CockroachDB, DuckDB
 | `source_table_name` / `source_schema` | Read the source straight from a table or view instead of Python memory. |
 | `source_query` | SQL string or SQLAlchemy SELECT/text on the merge connection. Use uniquely named output columns, bind runtime values, and qualify schemas in the query (not via `source_schema`). |
 | `key` | List of column names forming the unique key. Defaults to the target's primary key; **required** when the table does not exist yet. Key values always come from your data, so a key column DBMerge creates is never `AUTO_INCREMENT`/`SERIAL`/`IDENTITY`. |
-| `delete_mode` | `'no'` (default), `'delete'`, `'mark'`. |
+| `delete_mode` | `'no'` (default), `'delete'`, `'mark'`, `'signal'`. Only `'delete'` and `'mark'` act on absent keys. |
+| `delete_signal_field` | Required only in `'signal'` mode. Source-only Boolean or integer flag: `True`/`1` physically deletes an existing key; `False`/`0`/`NULL` merge normally. Signalled rows are never inserted or updated. Cannot be combined with `delete_mark_field`. |
 | `delete_mark_field` | Column flagged when a row is missing from the source. Must be a **dedicated** Boolean or Integer column. On MySQL/MariaDB a `BOOLEAN` is really `TINYINT(1)`, so the flag reads back as `0`/`1`. |
 | `merged_on_field` / `inserted_on_field` | Managed timestamps; values supplied in the source are ignored. Untracked merges use the destination clock; tracked merges sample the journal clock per write phase. |
 | `delete_mark_values` | `{'col': value}` written on a row when it is marked deleted, in addition to the flag (e.g. a load id). Requires `delete_mode='mark'`. |

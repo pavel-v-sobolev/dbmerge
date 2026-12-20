@@ -4,6 +4,9 @@ All notable changes to DBMerge. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+### Added
+- `delete_mode='signal'` with `delete_signal_field` physically deletes only existing target keys explicitly flagged in the source. Missing keys are untouched, so it works with incremental batches.
+
 ## [2.10.0] - 2026-12-12
 
 ### Added
@@ -36,7 +39,7 @@ All notable changes to DBMerge. The format follows [Keep a Changelog](https://ke
 ### Changed
 - Store consumer watermarks in `dbmerge_marts`, alongside pending rebuild requests. `MergeTracker.watermark()` and `mark_watermark()` are unchanged.
 - Marts without a saved watermark wait for tracked source changes and then run incrementally from `EPOCH`. Rebuilds require an explicit request. An interrupted rebuild remains pending and starts from its first block on the next pass; block labels are logged, not stored as checkpoints.
-- `MartContext.rebuild_from` is removed. `rebuild(ctx)` still yields a label after each committed block. `iter_rebuild_blocks(ctx)` generates labels from the two boundaries, without block numbers.
+- `MartContext.rebuild_from` is removed. `rebuild(ctx)` still yields a label after each committed block. `iter_rebuild_blocks(ctx)` labels periods as `[begin, end)`, without block numbers.
 - Log `Change block started` before incremental processing and `Rebuild block started` before default rebuilds and monthly writes in the PostgreSQL and ClickHouse examples.
 
 ### Fixed

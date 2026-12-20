@@ -119,8 +119,7 @@ def create_temp_table(merge, table_name):
     limit = merge.conn.dialect.max_identifier_length
     if len(table_name.encode('utf-8')) > limit:
         table_name = merge._truncate_to_bytes(table_name, limit - 9) + '_' + merge.unique_id
-    cols = [Column(c.name, c.type, primary_key=c.name in merge.key, autoincrement=False)
-            for c in merge.table.c]
+    cols = merge._staging_columns()
     merge.conn.commit()
     merge.temp_table = Table(table_name, merge.metadata, *cols, schema=merge.temp_schema,
                              prefixes=['GLOBAL TEMPORARY'], oracle_on_commit='PRESERVE ROWS')
@@ -164,6 +163,8 @@ def insert_changed_rows(merge):
     target, source = merge.table, merge.temp_table
     fields = [f for f in merge.data_fields if f not in merge.key and f not in merge.skip_update_fields]
     join = and_(*(target.c[f] == source.c[f] for f in merge.key))
+    if merge.delete_signal_field is not None:
+        join = and_(join, merge._without_delete_signal(source))
     changes = [differs(target.c[f], source.c[f]) for f in fields if f not in merge.skip_compare_fields]
     managed_mark = merge.delete_mark_field is not None and not merge.delete_mark_from_data
     if managed_mark:

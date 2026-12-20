@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-**DBMerge** is a Python library for bulk **UPSERT** across SQL databases: it inserts new rows and updates existing rows only when their values change. For snapshot synchronization, it can also delete or mark target rows missing from the source. The same Python API works across supported databases without dialect-specific merge statements in your code.
+**DBMerge** is a Python library for bulk **UPSERT** across SQL databases: it inserts new rows and updates existing rows only when their values change. It can also delete or mark rows missing from a snapshot, or delete rows explicitly flagged in an incremental batch. The same Python API works across supported databases without dialect-specific merge statements in your code.
 
 [![PyPI version](https://img.shields.io/pypi/v/dbmerge.svg)](https://pypi.org/project/dbmerge/)
 [![Python versions](https://img.shields.io/pypi/pyversions/dbmerge.svg)](https://pypi.org/project/dbmerge/)
@@ -31,7 +31,7 @@ DBMerge automates data update process by comparing your source data against the 
 
 - **Insert** new records that do not exist in the target table.
 - **Update** existing records only if their values have changed.
-- **Delete (or mark)** existing records in the target table that are no longer present in the source data.
+- **Delete or mark** target rows missing from a snapshot, or **physically delete** only rows explicitly flagged in the source.
 
 To ensure optimal performance, the library loads your data into a temporary table first, and then executes bulk synchronization queries.
 
@@ -87,7 +87,7 @@ This example uses only SQLite and SQLAlchemy: no database server, pandas or
 polars is required. The first merge creates `Facts`;
 repeating the same data against a persistent database makes no row changes.
 The default `delete_mode='no'` keeps target rows absent from the input. Do not
-enable deletion for a partial snapshot without a `delete_condition`.
+enable deletion or marking by absence for a partial snapshot without a `delete_condition`.
 
 ### Choose the guide for your task
 
@@ -96,6 +96,7 @@ enable deletion for a partial snapshot without a `delete_condition`.
 | Load new and changed rows without deleting anything | Quick start above |
 | Make a target table match a full snapshot | [Full snapshot](https://github.com/pavel-v-sobolev/dbmerge/blob/main/GUIDES.md#full-snapshot) |
 | Reconcile one month, shop, or tenant from a complete snapshot | [Scoped snapshot](https://github.com/pavel-v-sobolev/dbmerge/blob/main/GUIDES.md#scoped-snapshot) |
+| Load new and changed rows and delete flagged rows in the same batch | [Incremental batch with delete signals](https://github.com/pavel-v-sobolev/dbmerge/blob/main/GUIDES.md#incremental-batch-with-delete-signals) |
 | Refresh a table from a SQL table, view, or query | [SQL sources](https://github.com/pavel-v-sobolev/dbmerge/blob/main/GUIDES.md#sql-sources) |
 | Load PostgreSQL data directly into ClickHouse | [PostgreSQL to ClickHouse](https://github.com/pavel-v-sobolev/dbmerge/blob/main/POSTGRESQL_TO_CLICKHOUSE.md) |
 | Track writes, refresh derived tables, or coordinate workers (**beta**) | [Tracking, marts and leases](https://github.com/pavel-v-sobolev/dbmerge/blob/main/TRACKING_AND_MARTS.md) |
@@ -105,7 +106,7 @@ enable deletion for a partial snapshot without a `delete_condition`.
 
 - **Portable API:** The same merge workflow runs across supported backends. Column types, transaction guarantees and native loaders vary by database.
 - **Set-based writes:** Loads a staging table and reconciles rows in bulk; the loader and staging lifetime depend on the backend.
-- **Smart Deletion:** Supports scoped deletion. You can pass a SQLAlchemy logical expression to delete missing data only within a specific timeframe or subset (e.g., updating only a single month).
+- **Deletion options:** Reconcile a full or scoped snapshot, or delete explicitly flagged rows from an incremental batch.
 - **Auto-Schema Management:** Automatically creates missing tables or columns in the database.
 - **Audit:** Optional parameters to automatically add `merged_on` and `inserted_on` timestamps to track when rows were created or modified.
 - **Statistics:** Measures number of updated/inserted/deleted rows, total time and time for each operation step.

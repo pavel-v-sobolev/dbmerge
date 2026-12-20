@@ -730,8 +730,8 @@ class MartHandler:
         """
         periods = self.rebuild_blocks(ctx) if ctx.rebuild_periods is None else ctx.rebuild_periods
         for begin, end in periods:
-            label = f'{begin.isoformat()}..{end.isoformat()}'
-            ctx.logger.info("Mart %s: Rebuild block started (%s)", _mart_lease_label(ctx.destination), label)
+            label = f'[{begin.isoformat()}, {end.isoformat()})'
+            ctx.logger.info("Mart %s: Rebuild block started %s", _mart_lease_label(ctx.destination), label)
             yield label, begin, end
 
     def changed_since(self, ctx: MartContext, *columns) -> Any:

@@ -54,6 +54,7 @@ except ImportError:
     pa = pc = None
 
 from .dbmerge import logger, IncorrectParameter, IncorrectDataError, NoKeyError
+from ._delete_signal import source_projection, staging_column
 from ._chunks import arrow_table, python_columns
 from ._bulk_load import warn_without_pyarrow
 
@@ -146,9 +147,9 @@ def open_session(merge: DBMerge):
     # A TEMPORARY staging table belongs to the session of the client and to no database (see
     # create_temp_table), so temp_schema is dropped quietly then, as on PostgreSQL. A client made without a
     # session (autogenerate_session_id=False, e.g. to be shared between threads) would lose such a table
-    # right after creating it, so it gets a regular one, as delete_mode='delete' does.
+    # right after creating it, so it gets a regular one, as physical deletion does.
     has_session = merge.client.get_client_setting('session_id') is not None
-    if merge.delete_mode != 'delete' and has_session:
+    if merge.delete_mode not in ('delete', 'signal') and has_session:
         merge.temp_schema = None
     elif merge.temp_schema is None:
         merge.temp_schema = merge.schema
@@ -346,7 +347,7 @@ def create_temp_table(merge: DBMerge, temp_table_name):
     # crashed process leaves nothing behind. (Through SQLAlchemy it would not live: clickhouse-connect
     # drops the TEMPORARY prefix from its DDL, and clickhouse-driver opens a new session per statement.)
     #
-    # With delete_mode='delete' it has to be a regular table: DELETE runs as a mutation, which does not see
+    # For physical deletion it has to be a regular table: DELETE runs as a mutation, which does not see
     # temporary tables. A leftover of a crashed process is then recognized by its name (TEMP_TABLE_PREFIX).
     #
     # The columns are those of the data, typed as in the target, so that a value the target can not hold
@@ -355,6 +356,8 @@ def create_temp_table(merge: DBMerge, temp_table_name):
     # ORDER BY tuple(): the staging rows are only scanned and joined, sorting them on insert costs time
     # for nothing.
     columns = [Column(f, merge.table.c[f].type) for f in merge.data_fields]
+    if merge.delete_signal_field is not None:
+        columns.append(staging_column(merge.delete_signal_field, sqla_type_from_name('Int16')))
     columns_sql = ', '.join(f'{_quote(merge, c.name)} {c.type.name}' for c in columns)
     if merge.temp_schema is None:
         merge.client.command(f'CREATE TEMPORARY TABLE {_quote(merge, temp_table_name)} '
@@ -368,7 +371,7 @@ def create_temp_table(merge: DBMerge, temp_table_name):
 
 def insert_data_to_temp(merge: DBMerge):
     start_time = time.perf_counter()
-    fields = list(merge.data_fields)
+    fields = list(merge._staging_fields)
     # The client treats a dotted argument as already qualified. Quote each raw name before handing
     # it over, so a literal dot in a temporary table name is not interpreted as a database separator.
     staging = (_quote(merge, merge.temp_table.name) if merge.temp_schema is None else
@@ -416,7 +419,7 @@ def insert_source_table_to_temp(merge: DBMerge):
         rows = select_rows(merge)
     else:
         rows = _source_table_select(merge)
-    statement = insert(merge.temp_table).from_select(list(merge.data_fields), rows)
+    statement = insert(merge.temp_table).from_select(merge._staging_fields, rows)
     # insert_null_as_default=0: a NULL for a column that is not Nullable is refused, as it is in data
     # (LOAD_SETTINGS); INSERT ... SELECT would store 0, '' or 1970-01-01 in its place otherwise.
     _, merge.total_row_count = _insert(merge, statement, settings={'insert_null_as_default': 0})
@@ -426,7 +429,7 @@ def insert_source_table_to_temp(merge: DBMerge):
 def _source_table_select(merge):
     source = merge.source_table
     engine = source.info['clickhouse']['engine']
-    rows = select(*[source.c[f] for f in merge.data_fields])
+    rows = select(*source_projection(merge, source.c))
     if merge.source_condition is not None:
         condition = merge.source_condition
         if engine in EXTERNAL_DATABASE_ENGINES:
@@ -518,6 +521,8 @@ def insert_changed_rows(merge: DBMerge):
         return
 
     where = or_(*differences)
+    if merge.delete_signal_field is not None:
+        where = and_(where, merge._without_delete_signal(staging))
     if merge.update_condition is not None:
         where = and_(where, _adapt(merge.update_condition, current, staging))
 
@@ -552,6 +557,8 @@ def insert_new_rows(merge: DBMerge):
     existing_keys = select(*[target.c[k] for k in merge.key]).where(
         _key(merge, target).in_(_staging_keys(merge)))
     where = _key(merge, staging).not_in(existing_keys)
+    if merge.delete_signal_field is not None:
+        where = and_(where, merge._without_delete_signal(staging))
     if merge.insert_condition is not None:
         where = and_(where, _adapt(merge.insert_condition, None, staging))
 
@@ -605,13 +612,16 @@ def insert_marked_rows(merge: DBMerge):
     merge.delete_time = time.perf_counter() - start_time
 
 
-def delete_rows_missing_in_source(merge: DBMerge):
+def delete_rows(merge: DBMerge):
     # A lightweight DELETE: it masks the rows at once, and they are gone physically with the next merges
     # of the parts. Being a mutation, it does not see temporary tables, which is why the staging table is a
     # regular one in this mode (see create_temp_table).
     start_time = time.perf_counter()
     target = merge.table.alias('t')
-    where = [_key(merge, target).not_in(_staging_keys(merge))]
+    if merge.delete_signal_field is None:
+        where = [_key(merge, target).not_in(_staging_keys(merge))]
+    else:
+        where = [_key(merge, target).in_(_staging_keys(merge, signalled=True))]
     if merge.delete_condition is not None:
         where.append(_adapt(merge.delete_condition, target, None))
 
@@ -636,9 +646,18 @@ def _current_rows(merge: DBMerge):
     return final(rows, target).subquery('t')
 
 
-def _staging_keys(merge: DBMerge):
+def _staging_keys(merge: DBMerge, *, signalled=False):
     staging = merge.temp_table.alias('sk')
-    return select(*[staging.c[k] for k in merge.key])
+    keys = select(*[staging.c[k] for k in merge.key])
+    return keys.where(merge._with_delete_signal(staging)) if signalled else keys
+
+
+def is_delete_signal_type(kind):
+    return isinstance(kind, ChSqlaType) and re.fullmatch(r'Bool|U?Int\d+', _base_type_name(kind.name)) is not None
+
+
+def staged_delete_signal_is_invalid(merge: DBMerge, statement):
+    return bool(_rows(merge, statement))
 
 
 def _key(merge: DBMerge, table):

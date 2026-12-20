@@ -1,7 +1,7 @@
 """Seed the PostgreSQL mart demo: python examples/seed_product_daily_sales.py.
 
 Uses a disposable target.orders table. Rerunning upserts the same four orders;
-it does not delete any other orders. Share this tracker with the mart workers.
+it does not delete any other orders. Use the same tracking journal for the mart workers.
 """
 
 from datetime import date
@@ -20,7 +20,7 @@ ROWS = [
 ]
 
 
-def seed(engine, tracker):
+def seed(engine):
     with engine.begin() as conn:
         conn.execute(text('CREATE SCHEMA IF NOT EXISTS target'))
         conn.execute(text('''CREATE TABLE IF NOT EXISTS target.orders (
@@ -28,16 +28,18 @@ def seed(engine, tracker):
             "Product" INTEGER NOT NULL, "Shop" INTEGER NOT NULL, "Amount" NUMERIC(18, 2) NOT NULL,
             is_deleted BOOLEAN NOT NULL DEFAULT false, merged_on TIMESTAMPTZ NOT NULL
         )'''))
-    with DBMerge(engine, tracker=tracker, schema='target', table_name='orders',
-                 key=['Order'], data=[dict(row, is_deleted=False) for row in ROWS],
-                 merged_on_field='merged_on', delete_mode='no') as merge:
+    with (
+        MergeTracker(engine) as tracker,
+        DBMerge(engine, tracker=tracker, schema='target', table_name='orders',
+                key=['Order'], data=[dict(row, is_deleted=False) for row in ROWS],
+                merged_on_field='merged_on', delete_mode='no') as merge,
+    ):
         return merge.exec()
 
 
 if __name__ == '__main__':
     engine = create_engine('postgresql://postgres:postgres@localhost:5432/dbmerge')
     try:
-        with MergeTracker(engine) as tracker:
-            print(seed(engine, tracker))
+        print(seed(engine))
     finally:
         engine.dispose()

@@ -8,6 +8,7 @@ from sqlalchemy import column, false, literal_column, select, text, types
 from sqlalchemy.sql.elements import TextClause
 from sqlalchemy.sql.selectable import SelectBase
 
+from ._delete_signal import source_projection
 from ._source_select import validate_source_select
 
 _SAMPLE_TYPES = {bool: types.Boolean, int: types.BigInteger, float: types.Double,
@@ -52,7 +53,7 @@ def as_source(merge, query):
 
 def select_rows(merge):
     fields = {c.name: c for c in merge.source_table.c}
-    statement = select(*(fields[name] for name in merge.data_fields))
+    statement = select(*source_projection(merge, fields))
     if merge.source_condition is not None:
         statement = statement.where(merge.source_condition)
         dialect = merge.ch_dialect if hasattr(merge, 'ch_dialect') else merge.conn.dialect
