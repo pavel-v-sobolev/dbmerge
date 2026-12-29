@@ -1,11 +1,8 @@
 """CockroachDB-specific transaction retry support."""
 
-import random
-import time
-
 from sqlalchemy.exc import DBAPIError
 
-from .dbmerge import logger
+from ._retry import wait_for_retry
 
 MAX_RETRIES = 5
 INITIAL_BACKOFF_SECONDS = 0.05
@@ -24,58 +21,35 @@ def _is_retryable(error: BaseException) -> bool:
     return False
 
 
-def _reset_statistics(merge):
-    # For in-memory sources this is the input size used by the staging loaders.
-    # SQL sources recalculate it when INSERT ... SELECT runs again.
-    if merge.source_table is not None:
-        merge.total_row_count = 0
-    merge.inserted_row_count = 0
-    merge.updated_row_count = 0
-    merge.deleted_row_count = 0
-    merge.total_time = 0
-    merge.temp_insert_time = 0
-    merge.insert_time = 0
-    merge.update_time = 0
-    merge.delete_time = 0
-    if merge._changes is not None:
-        merge._changes.inserted.clear()
-        merge._changes.updated.clear()
-        merge._changes.deleted.clear()
-
-
 def execute_merge(merge, run_steps):
     """Retry the whole merge after a CockroachDB serialization failure.
 
     On retry, use a fresh session and staging table. With step commits enabled,
     earlier writes remain committed; retry re-runs the phases rather than undoing them.
     """
-    for attempt in range(MAX_RETRIES + 1):
+    for attempt in range(merge.retry_count + 1):
         try:
             return run_steps()
         except DBAPIError as error:
-            if not _is_retryable(error) or attempt >= MAX_RETRIES:
+            if not _is_retryable(error):
                 raise
-            try:
-                merge.conn.rollback()
-            except Exception:
-                pass
-            # Cockroach staging tables are regular tables, not session-local TEMP tables.
-            # Remove the failed attempt's table before creating the replacement.
-            staging = merge.temp_table
-            try:
+            if attempt < merge.retry_count:
+                try:
+                    merge.conn.rollback()
+                except Exception:
+                    pass
+                # Release the session before sleeping. Final failure cleanup belongs to _exec.
+                staging = merge.temp_table
                 merge._drop_temp_table()
-            except Exception as cleanup_error:
-                logger.warning(f'Could not drop failed CockroachDB staging table before retry: {cleanup_error}')
-            else:
-                if staging is not None:
-                    # The next attempt can use the same second-based table name.
-                    staging.metadata.remove(staging)
-            merge._close_connection()
+                merge._close_connection()
+            reason = f'{type(error.orig).__name__} (SQLSTATE 40001)'
+            if not wait_for_retry(merge, 'CockroachDB', attempt, reason,
+                                  INITIAL_BACKOFF_SECONDS, MAX_BACKOFF_SECONDS):
+                raise
             merge.conn = merge.engine.connect()
-            _reset_statistics(merge)
-            merge._create_temp_table()
-            delay = min(INITIAL_BACKOFF_SECONDS * (2 ** attempt), MAX_BACKOFF_SECONDS)
-            delay *= random.uniform(0.8, 1.2)
-            logger.warning(f'CockroachDB transaction retry {attempt + 1}/{MAX_RETRIES} '
-                           f'after SQLSTATE 40001; waiting {delay:.2f}s')
-            time.sleep(delay)
+            merge._reset_statistics()
+            # Conditions passed to exec() reference this exact Table. Replacing
+            # it can add a stale FROM even when the generated name is identical.
+            staging.create(merge.conn, checkfirst=False)
+            merge.conn.commit()
+            merge.temp_table = staging

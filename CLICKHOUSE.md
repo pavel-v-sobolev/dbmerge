@@ -84,6 +84,9 @@ server metrics, so do not infer physical staging size from them in that case.
 ## Limitations
 
 - Transactions are not supported in this ClickHouse workflow: each statement takes effect as soon as it runs. `commit_all_steps` does not make the merge atomic.
+- `retry_count=None` allows three additional attempts across the whole merge on transport failures, including a lost response to a target write. Each retry recreates staging, reloads the full source and repeats update, insert and any delete/mark phase. Earlier writes remain visible. Unchanged rows are normally skipped, but `force_update=True` can write another version and advance `merged_on`. Use `retry_count=0` if replay is unsafe, especially with a changing SQL source or side effects.
+- Base delays double from 5 s to a cap of 60 s, then vary randomly by ±20%. The default waits are 4–6, 8–12 and 16–24 seconds. DBMerge logs `WARNING` before each retry and `ERROR` on exhaustion, then re-raises the exception.
+- Counts and phase times describe the final successful attempt. `MergeTracker` conservatively records a change if a previous attempt may have written to the target, even when the final counts are zero.
 - Use `clickhouse-connect` (`clickhousedb://` or a `clickhouse_connect` client). `clickhouse-sqlalchemy` is not supported: it opens a new session for each statement, so the staging table would not persist between steps.
 
 ## Further reading

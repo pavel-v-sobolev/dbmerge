@@ -5,10 +5,12 @@ All notable changes to DBMerge. The format follows [Keep a Changelog](https://ke
 ## [Unreleased]
 
 ### Changed
+- `commit_all_steps` now defaults to `False`: DBMerge commits transactional data changes together. Pass `True` for the previous per-phase commits. DDL and ClickHouse writes are not made atomic.
 - PostgreSQL, CockroachDB, SQLite, DuckDB and SQL Server now update directly from staging (`UPDATE ... FROM`), as do MySQL and MariaDB via multi-table `UPDATE`. Oracle keeps its correlated update and ClickHouse inserts replacement rows.
 - `data_types` now declares target columns even if omitted from the source. This can create additional columns on CREATE or ALTER. Remove unused declarations to keep the previous schema. Omitted values are not supplied to INSERT or UPDATE; delete signals stay staging-only.
 
 ### Added
+- `DBMerge(..., retry_count=None)` and `exec(retry_count=...)` control additional attempts. Defaults: five CockroachDB serialization retries, three full ClickHouse merge retries on transport failures, otherwise none. Set `0` to disable. ClickHouse writes from earlier attempts are not rolled back.
 - `DBMerge(..., force_update=True)` updates eligible matching rows without comparing values, including timestamp-only updates for repeated keys. Disabled by default.
 - `MergeTracker.lease(name)` holds a named resource across multiple operations. `active_leases(prefix)` lists live ordinary lease names across owners. See [named leases](TRACKING_AND_MARTS.md#named-leases-across-multiple-writes).
 - `Lease.acquire_handle(name)` captures a specific acquisition; `Lease.release(name, token=...)` releases only that generation.

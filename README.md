@@ -139,7 +139,8 @@ The staging table is loaded in bulk where the driver allows it: `COPY FROM STDIN
 - **Deletion scope:** By default, DBMerge keeps target rows missing from the source. With `delete_mode='delete'` or `'mark'` and no `delete_condition`, the source is treated as a complete snapshot. If an empty source is accepted, every target row is deleted or marked.
 - **Explicit deletes (since 2.11.0):** For incremental batches, use `delete_mode='signal'` with `delete_signal_field` to delete only existing keys explicitly flagged in the source. See the [incremental batch recipe](https://github.com/pavel-v-sobolev/dbmerge/blob/main/GUIDES.md#incremental-batch-with-delete-signals).
 - **Column types:** When creating tables or columns automatically, DBMerge uses source types where available and can infer types from sampled values. Specify types explicitly when precision, length, or timezone handling matters.
-- **Commits:** On transactional backends, DBMerge commits each phase separately by default (`commit_all_steps=True`) when it manages the transaction. If a later phase fails, earlier commits remain in place.
+- **Commits:** DBMerge commits transactional data changes together by default (`commit_all_steps=False`). DDL commits separately. With `True`, earlier phases survive a later failure.
+- **Retries:** `retry_count=None` uses backend defaults: five CockroachDB retries on `40001`, three full ClickHouse merge retries on transport failures, otherwise none. ClickHouse writes may be replayed; use `retry_count=0` when the source or writes are not safe to repeat.
 
 See [Before You Run a Merge](https://github.com/pavel-v-sobolev/dbmerge/blob/main/DOCUMENTATION.md#before-you-run-a-merge) for examples and a pre-merge checklist.
 

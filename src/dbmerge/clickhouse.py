@@ -43,7 +43,8 @@ from clickhouse_connect.cc_sqlalchemy.dialect import ClickHouseDialect
 from clickhouse_connect.cc_sqlalchemy.datatypes.base import ChSqlaType, sqla_type_from_name
 from clickhouse_connect.cc_sqlalchemy.sql import final
 from clickhouse_connect.driver.binding import DT64Param, format_query_value
-from clickhouse_connect.driver.exceptions import DatabaseError
+from clickhouse_connect.driver.exceptions import DatabaseError, OperationalError
+from urllib3.exceptions import ProtocolError, TimeoutError as HTTPTimeoutError
 
 try:
     import pyarrow as pa
@@ -54,6 +55,7 @@ except ImportError:
     pa = pc = None
 
 from .dbmerge import logger, IncorrectParameter, IncorrectDataError, NoKeyError
+from ._retry import wait_for_retry
 from ._delete_signal import source_projection, staging_column
 from ._chunks import arrow_table, python_columns
 from ._bulk_load import warn_without_pyarrow
@@ -88,6 +90,9 @@ DEFAULT_CHUNK_SIZE = 1_000_000
 
 # The default max_query_size of ClickHouse, the longest statement it parses (see _execute).
 DEFAULT_MAX_QUERY_SIZE = 262_144
+MAX_RETRIES = 3
+INITIAL_BACKOFF_SECONDS = 5.0
+MAX_BACKOFF_SECONDS = 60.0
 
 # Settings of every insert into the staging table.
 # input_format_null_as_default=0: otherwise a NULL arriving for a non-nullable column is silently stored as
@@ -364,6 +369,12 @@ def create_temp_table(merge: DBMerge, temp_table_name):
     columns = [Column(f, merge.table.c[f].type) for f in merge.data_fields]
     if merge.delete_signal_field is not None:
         columns.append(staging_column(merge.delete_signal_field, sqla_type_from_name('Int16')))
+    _create_staging(merge, temp_table_name, columns)
+    merge.temp_table = Table(temp_table_name, merge.metadata, *columns, schema=merge.temp_schema,
+                             info={'session_temporary': merge.temp_schema is None})
+
+
+def _create_staging(merge, temp_table_name, columns):
     columns_sql = ', '.join(f'{_quote(merge, c.name)} {c.type.name}' for c in columns)
     if merge.temp_schema is None:
         merge.client.command(f'CREATE TEMPORARY TABLE {_quote(merge, temp_table_name)} '
@@ -371,8 +382,41 @@ def create_temp_table(merge: DBMerge, temp_table_name):
     else:
         merge.client.command(f'CREATE TABLE {_table_name(merge, merge.temp_schema, temp_table_name)} '
                              f'({columns_sql}) ENGINE = MergeTree ORDER BY tuple()')
-    merge.temp_table = Table(temp_table_name, merge.metadata, *columns, schema=merge.temp_schema,
-                             info={'session_temporary': merge.temp_schema is None})
+
+
+def _transport_error(error):
+    # clickhouse-connect wraps urllib3 failures in OperationalError. Do not
+    # retry arbitrary server exceptions or bad data based on message text.
+    if isinstance(error, OperationalError):
+        error = error.__cause__ or error.__context__
+    if isinstance(error, (ConnectionError, TimeoutError, ProtocolError, HTTPTimeoutError)):
+        return error
+    return None
+
+
+def execute_merge(merge: DBMerge, run_steps):
+    """Replay all data phases against current target rows, without a rollback."""
+    staging = merge.temp_table
+    merge._ch_target_write_sent = False
+    for attempt in range(merge.retry_count + 1):
+        try:
+            if attempt:
+                merge._retry_phase = 'LEASE'
+                merge._check_lease()
+                merge._reset_statistics()
+                merge._retry_phase = 'STAGING'
+                # A timed-out insert may have succeeded. Rebuild from scratch,
+                # preserving the Table referenced by caller-supplied conditions.
+                drop_table(merge, staging)
+                _create_staging(merge, staging.name, staging.c)
+            return run_steps()
+        except (OperationalError, ConnectionError, TimeoutError, ProtocolError, HTTPTimeoutError) as error:
+            cause = _transport_error(error)
+            if cause is None or not wait_for_retry(merge, 'ClickHouse', attempt, type(cause).__name__,
+                                                  INITIAL_BACKOFF_SECONDS, MAX_BACKOFF_SECONDS):
+                raise
+            if merge._ch_target_write_sent:
+                merge._retry_may_have_changed_target = True
 
 
 def insert_data_to_temp(merge: DBMerge):
@@ -692,6 +736,8 @@ def _compile(merge: DBMerge, statement):
 
 def _execute(merge: DBMerge, statement, settings=None):
     sql, parameters, settings = _prepared(merge, statement, settings)
+    if statement.table is merge.table:
+        merge._ch_target_write_sent = True
     return sql, merge.client.command(sql, parameters=parameters, settings=settings)
 
 

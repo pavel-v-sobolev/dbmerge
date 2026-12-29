@@ -57,12 +57,34 @@ def test_cockroach_retry_recognizes_only_serialization_failures():
     assert not cockroach_retry._is_retryable(DBAPIError.instance('statement', {}, OtherPgError(), Exception))
 
 
-def test_cockroach_retry_retries_whole_merge_and_resets_statistics(monkeypatch):
+@pytest.fixture
+def retry_delays(monkeypatch):
+    delays = []
+    monkeypatch.setattr('dbmerge._retry.sleep', delays.append)
+    return delays
+
+
+@pytest.mark.parametrize('factor', [0.8, 1.2])
+def test_retry_backoff_bounds(monkeypatch, retry_delays, factor):
+    from types import SimpleNamespace
+    from dbmerge import _retry
+
+    merge = SimpleNamespace(table_full_name='target.t', _retry_phase='UPDATE', retry_count=7)
+    monkeypatch.setattr(_retry, 'uniform', lambda low, high: low if factor < 1 else high)
+    for attempt in range(7):
+        assert _retry.wait_for_retry(merge, 'ClickHouse', attempt, 'TimeoutError', 5, 60)
+    assert retry_delays == pytest.approx([factor * s for s in (5, 10, 20, 40, 60, 60, 60)])
+
+
+def test_cockroach_retry_retries_whole_merge_and_resets_statistics(monkeypatch, retry_delays, caplog):
     class PgError(Exception):
         sqlstate = '40001'
 
     class FakeConnection:
         closed = False
+
+        def commit(self):
+            pass
 
         def rollback(self):
             pass
@@ -75,6 +97,9 @@ def test_cockroach_retry_retries_whole_merge_and_resets_statistics(monkeypatch):
             return FakeConnection()
 
     class FakeMerge:
+        table_full_name = 'target.t'
+        _retry_phase = 'COMMIT'
+        _reset_statistics = DBMerge._reset_statistics
         engine = FakeEngine()
         conn = FakeConnection()
         source_table = None
@@ -88,14 +113,12 @@ def test_cockroach_retry_retries_whole_merge_and_resets_statistics(monkeypatch):
         def _drop_temp_table(self):
             self.temp_table = None
 
-        def _create_temp_table(self):
-            self.created = True
-
     merge = FakeMerge()
     merge._changes = MergeChanges(inserted=[{'id': 1}], updated=[{'id': 2}], deleted=[{'id': 3}])
-    staging_metadata = merge.temp_table.metadata
-    monkeypatch.setattr(cockroach_retry, 'MAX_RETRIES', 1)
-    monkeypatch.setattr(cockroach_retry.time, 'sleep', lambda _: None)
+    staging = merge.temp_table
+    created = []
+    monkeypatch.setattr(staging, 'create', lambda conn, checkfirst: created.append(conn))
+    merge.retry_count = 1
     calls = []
 
     def run_steps():
@@ -107,10 +130,23 @@ def test_cockroach_retry_retries_whole_merge_and_resets_statistics(monkeypatch):
 
     assert cockroach_retry.execute_merge(merge, run_steps) == 'complete'
     assert len(calls) == 2
-    assert merge.created
-    assert 'staging' not in staging_metadata.tables
+    assert created == [merge.conn]
+    assert merge.temp_table is staging
     assert merge.total_row_count == 9
     assert merge.inserted_row_count == merge.updated_row_count == merge.deleted_row_count == 0
+
+    def always_conflicts():
+        calls.append(True)
+        raise DBAPIError.instance('statement', {}, PgError(), Exception)
+
+    calls.clear()
+    caplog.clear()
+    with pytest.raises(DBAPIError):
+        cockroach_retry.execute_merge(merge, always_conflicts)
+    assert len(calls) == 2
+    assert len(retry_delays) == 2 and all(0.04 <= s <= 0.06 for s in retry_delays)
+    assert [r.levelname for r in caplog.records] == ['WARNING', 'ERROR']
+    assert all('target.t' in msg and 'PgError (SQLSTATE 40001) during COMMIT' in msg for msg in caplog.messages)
 
 
 @pytest.mark.parametrize('engine_name', [name for name in engines if name.startswith('cockroachdb')])
@@ -126,8 +162,6 @@ def test_cockroach_retry_reloads_input_before_marking_missing_rows(engine_name, 
         with dbmerge(engine=engine, table_name=name, schema='target', data=rows,
                      key=['id'], delete_mark_field='deleted') as merge:
             merge.exec()
-        # Force the retry to reuse the staging name even on a slow runner.
-        monkeypatch.setattr(dbmerge, '_temp_table_timestamp', lambda self: '261208120000')
         with dbmerge(engine=engine, table_name=name, schema='target', data=pl.DataFrame({'id': [1], 'qty': [11]}),
                      delete_mode='mark', delete_mark_field='deleted') as merge:
             update = merge._update_not_matching_data
@@ -140,7 +174,8 @@ def test_cockroach_retry_reloads_input_before_marking_missing_rows(engine_name, 
                 return update()
 
             monkeypatch.setattr(merge, '_update_not_matching_data', update_with_retry)
-            result = merge.exec(commit_all_steps=False)
+            assert merge._retry_count == 5
+            result = merge.exec(retry_count=1, update_condition=merge.temp_table.c.qty > merge.table.c.qty)
             table = merge.table
         assert attempts == [1, 1]
         assert (result.total_row_count, result.updated_row_count, result.deleted_row_count) == (1, 1, 1)
@@ -158,6 +193,165 @@ def test_cockroach_retry_reloads_input_before_marking_missing_rows(engine_name, 
 
 key = ['Shop','Product','Date']
 data_types = {'Shop':String(100),'Product':String(100)}
+
+
+@pytest.mark.parametrize('engine_name', [name for name in engines if name == 'clickhouse'])
+def test_clickhouse_retry_reloads_staging(engine_name, monkeypatch, retry_delays, caplog):
+    from clickhouse_connect.driver.exceptions import OperationalError
+    from urllib3.exceptions import ProtocolError
+
+    engine = make_engine(engine_name)
+    options = dict(engine=engine, table_name='retry_input', schema='target', key=['id'])
+    drop_table_if_exists(engine, 'retry_input', schema='target')
+    try:
+        with DBMerge(**options, data=[dict(id=1, qty=1)]) as seed:
+            seed.exec()
+        with DBMerge(**options, data=[dict(id=1, qty=2), dict(id=2, qty=3)]) as merge:
+            load = merge._insert_data_to_temp
+            attempts = []
+
+            def interrupted():
+                load()
+                attempts.append(True)
+                if len(attempts) == 1:
+                    raise OperationalError('lost response') from ProtocolError('connection reset')
+
+            monkeypatch.setattr(merge, '_insert_data_to_temp', interrupted)
+            result = merge.exec(update_condition=merge.temp_table.c.qty > merge.table.c.qty)
+            assert merge.retry_count == 3 and len(attempts) == 2
+            assert any('retry 1/3' in msg and 'ProtocolError during STAGING' in msg for msg in caplog.messages)
+            assert (result.updated_row_count, result.inserted_row_count) == (1, 1)
+    finally:
+        drop_table_if_exists(engine, 'retry_input', schema='target')
+
+
+@pytest.mark.parametrize('engine_name', [name for name in engines if name == 'clickhouse'])
+@pytest.mark.parametrize('phase, force', [('update', False), ('insert', False), ('delete', False),
+                                          ('mark', False), ('insert', True)])
+def test_clickhouse_retry_after_target_write(engine_name, monkeypatch, tmp_path, phase, force, retry_delays, caplog):
+    from dbmerge import MergeTracker
+
+    engine = make_engine(engine_name)
+    name = 'retry_' + uuid.uuid4().hex[:10]
+    options = dict(engine=engine, table_name=name, schema='target', key=['id'], merged_on_field='stamp')
+    mode = phase if phase in ('delete', 'mark') else 'no'
+    if mode == 'mark':
+        options['delete_mark_field'] = 'deleted'
+    method = {'update': '_update_not_matching_data', 'insert': '_insert_missing_data',
+              'delete': '_delete_rows', 'mark': '_mark_rows_missing_in_source'}[phase]
+    journal = create_engine(f'sqlite:///{tmp_path}/journal.db')
+    try:
+        seed_rows = [dict(id=1, qty=1)]
+        if mode != 'no':
+            seed_rows.append(dict(id=3, qty=3))
+        with DBMerge(**options, data=seed_rows) as seed:
+            seed.exec()
+        with MergeTracker(journal) as tracker, DBMerge(
+                **options, data=[dict(id=1, qty=4), dict(id=2, qty=2)], retry_count=1,
+                tracker=tracker, delete_mode=mode, force_update=force) as merge:
+            write = getattr(merge, method)
+            load = merge._insert_data_to_temp
+            loads = []
+            writes = []
+
+            def reload():
+                loads.append(True)
+                load()
+
+            def lost_ack():
+                write()
+                writes.append((merge.updated_row_count, merge.inserted_row_count, merge.deleted_row_count))
+                if len(writes) == 1:
+                    raise TimeoutError('target response lost')
+
+            monkeypatch.setattr(merge, '_insert_data_to_temp', reload)
+            monkeypatch.setattr(merge, method, lost_ack)
+            result = merge.exec()
+            assert len(loads) == len(writes) == 2
+            assert len(retry_delays) == 1 and 4 <= retry_delays[0] <= 6
+            assert any(f'"target.{name}" after TimeoutError during {phase.upper()};' in msg for msg in caplog.messages)
+            assert not any(r.levelname == 'ERROR' for r in caplog.records)
+            assert writes[0] == (1, int(phase != 'update'), int(mode != 'no'))
+            assert (result.updated_row_count, result.inserted_row_count, result.deleted_row_count) == (
+                2 if force else 0, int(phase == 'update'), 0)
+            assert merge.tracking_record.changed
+            table = merge.table
+        stmt = select(table.c.id, table.c.qty).order_by(table.c.id)
+        if mode == 'mark':
+            stmt = stmt.where(table.c.deleted == False)
+        with engine.connect() as conn:
+            assert conn.execute(_final_on_clickhouse(engine, stmt, table)).all() == [(1, 4), (2, 2)]
+    finally:
+        journal.dispose()
+        drop_table_if_exists(engine, name, schema='target')
+
+
+@pytest.mark.parametrize('engine_name', [name for name in engines if name == 'clickhouse'])
+@pytest.mark.parametrize('override, error, expected', [
+    (0, TimeoutError, 1), (None, ConnectionResetError, 2), (2, TimeoutError, 3), (2, ValueError, 1),
+])
+def test_clickhouse_retry_budget(engine_name, monkeypatch, override, error, expected, retry_delays, caplog):
+    engine = make_engine(engine_name)
+    name = 'retry_' + uuid.uuid4().hex[:10]
+    try:
+        with DBMerge(engine, name, [dict(id=1)], key=['id'], schema='target', retry_count=1) as merge:
+            attempts = []
+
+            def fail():
+                attempts.append(True)
+                raise error('staging failed')
+
+            monkeypatch.setattr(merge, '_insert_data_to_temp', fail)
+            with pytest.raises(error, match='staging failed'):
+                merge.exec(retry_count=override)
+            assert len(attempts) == expected
+            assert len(retry_delays) == expected - 1
+            logs = [r for r in caplog.records if r.getMessage().startswith('ClickHouse merge ')]
+            levels = ['WARNING'] * (expected - 1) + ['ERROR'] if expected > 1 else []
+            assert [r.levelname for r in logs] == levels
+            assert all(f'{error.__name__} during STAGING' in r.getMessage() for r in logs)
+            assert all('staging failed' not in r.getMessage() for r in logs)
+    finally:
+        drop_table_if_exists(engine, name, schema='target')
+
+
+@pytest.mark.parametrize('value', [-1, True, False, '2', 1.5, 1])
+def test_retry_count_validation(value):
+    engine = create_engine('sqlite://')
+    options = dict(engine=engine, table_name='facts', key=['id'], data=[dict(id=1)])
+    try:
+        # SQLite rejects positive counts too: no supported retry policy.
+        with pytest.raises(IncorrectParameter, match='retry_count'):
+            DBMerge(**options, retry_count=value)
+        with DBMerge(**options, retry_count=0) as merge:
+            with pytest.raises(IncorrectParameter, match='retry_count'):
+                merge.exec(retry_count=value)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize('defaults, overrides, expected', [
+    ({}, {}, 1), ({'commit_all_steps': True}, {}, 2),
+    ({'commit_all_steps': True}, {'commit_all_steps': False}, 1),
+    ({}, {'commit_all_steps': True}, 2),
+])
+def test_commit_default_rolls_back_update_on_later_failure(monkeypatch, defaults, overrides, expected):
+    engine = create_engine('sqlite://')
+    try:
+        with DBMerge(engine, 'facts', [dict(id=1, qty=1)], key=['id']) as seed:
+            seed.exec()
+        with DBMerge(engine, 'facts', [dict(id=1, qty=2)], key=['id'], **defaults) as merge:
+            def fail_insert():
+                assert merge.updated_row_count == 1
+                raise RuntimeError('insert failed')
+
+            monkeypatch.setattr(merge, '_insert_missing_data', fail_insert)
+            with pytest.raises(RuntimeError, match='insert failed'):
+                merge.exec(**overrides)
+        with engine.connect() as conn:
+            assert conn.scalar(select(seed.table.c.qty)) == expected
+    finally:
+        engine.dispose()
 
 
 def _reflect_facts(engine, table_name='Facts'):

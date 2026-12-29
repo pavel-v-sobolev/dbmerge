@@ -407,6 +407,10 @@ class MergeTracker:
                 if hasattr(merge, '_execution_tracker'):
                     merge._execution_tracker = None
                     merge._execution_lease_handle = None
+            # A ClickHouse write can succeed before its response is lost. The
+            # replay then sees the new rows and legitimately reports zero.
+            if getattr(merge, '_retry_may_have_changed_target', False) is True:
+                return True
             return (getattr(merge, "inserted_row_count", 0)
                     + getattr(merge, "updated_row_count", 0)
                     + getattr(merge, "deleted_row_count", 0)) > 0

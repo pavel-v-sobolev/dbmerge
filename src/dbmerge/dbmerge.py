@@ -301,7 +301,8 @@ class DBMerge:
                  dry_run: bool = False,
                  returning: Literal['keys', 'rows'] | None = None,
                  delete_signal_field: str | None = None,
-                 force_update: bool = False) -> None:
+                 force_update: bool = False,
+                 retry_count: int | None = None) -> None:
         """
         Init function prepares the database and internal structures before the merge operation.
         
@@ -400,7 +401,8 @@ class DBMerge:
             can_create_table (bool, optional): Allows the module to automatically create the target table if it does not exist (default is True).
             can_create_columns (bool, optional): Allows the module to append missing columns to the target table (default is True).
             can_create_schemas (bool, optional): Allows the module to automatically create target and temp schema if they don't exist (default is True).
-            commit_all_steps (bool, optional): Default commit_all_steps for exec() (default True). See exec().
+            commit_all_steps (bool, optional): Default commit_all_steps for exec() (default False). See exec().
+            retry_count (int, optional): Extra attempts: None uses the dialect policy, 0 disables retries.
             chunk_size (int | None, optional): Default chunk_size for exec() (default None). See exec().
             bulk_load (bool, optional): Default bulk_load for exec() (default True). See exec().
             dry_run (bool, optional): Stage input and predict target DDL and row changes without
@@ -488,6 +490,7 @@ class DBMerge:
                 raise IncorrectParameter(f'returning is not supported on {dialect_name}')
             # The module that does what this dialect needs done differently, None for the generic flow.
             self._dialect_module = _load_dialect_module(dialect_name)
+            self._retry_count = self._resolve_retry_count(retry_count)
 
             self.data = data
             self.engine = engine
@@ -512,7 +515,7 @@ class DBMerge:
 
             # Execution defaults (see exec). A merge run through MergeTracker has no place to pass
             # these to exec, so they are set here and exec() falls back to them unless overridden.
-            self._commit_all_steps = True if commit_all_steps is None else commit_all_steps
+            self._commit_all_steps = False if commit_all_steps is None else commit_all_steps
             self._chunk_size = chunk_size
             self._bulk_load = bulk_load
 
@@ -556,17 +559,8 @@ class DBMerge:
                     self.source_schema = None
 
             self.total_row_count = 0
-            self.inserted_row_count =0 
-            self.updated_row_count = 0
-            self.deleted_row_count = 0
-            self.total_time = 0
-            self.temp_insert_time = 0
-            self.insert_time = 0
-            self.update_time = 0
-            self.delete_time = 0
-            self.insert_sql = ''
-            self.update_sql = ''
-            self.delete_sql = ''
+            self._reset_statistics()
+            self._retry_may_have_changed_target = False
             
             self.skip_update_fields = skip_update_fields if skip_update_fields is not None else []
             self.skip_compare_fields = skip_compare_fields if skip_compare_fields is not None else []
@@ -872,10 +866,20 @@ class DBMerge:
                         self.table_full_name, plan.blocked_reason)
 
 
+    def _resolve_retry_count(self, count):
+        default = 0 if self._borrowed_connection else getattr(self._dialect_module, 'MAX_RETRIES', 0)
+        if count is None:
+            return default
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise IncorrectParameter('retry_count must be a non-negative integer or None')
+        if count and not default:
+            raise IncorrectParameter('retry_count > 0 requires CockroachDB or ClickHouse without a borrowed connection')
+        return count
+
     def exec(self, delete_condition: ColumnElement=None, source_condition: ColumnElement=None,
              update_condition: ColumnElement=None, insert_condition: ColumnElement=None,
              commit_all_steps: bool | None = None, chunk_size: int | None = None,
-             bulk_load: bool | None = None) -> mergeResult:
+             bulk_load: bool | None = None, *, retry_count: int | None = None) -> mergeResult:
         """
         Run the merge and return its statistics. Open a new instance to run again
         after the merge phases finish or fail. If acquisition raises LeaseBusy before
@@ -919,6 +923,9 @@ class DBMerge:
                 the value given to the constructor. Must be a real boolean: a string such as 'false' is rejected instead of
                 being treated as truthy. When DBMerge manages the transaction, schema changes commit separately.
                 Omit this option in an external transaction. Has no effect on ClickHouse.
+            retry_count (int, optional): Extra attempts after the first. None inherits the constructor
+                setting (CockroachDB: 5 serialization retries; ClickHouse: 3 full merge transport retries;
+                otherwise 0). Zero disables DBMerge retries.
             chunk_size (int, optional): Defines the batch size when inserting raw data (from lists of dicts, dicts of lists
                 or Pandas/Polars DataFrames) into the temporary table to avoid memory/query-size limits. None (default) takes
                 the value given to the constructor, and that in turn defaults to 10000, to 100,000 for the bulk copy of
@@ -950,19 +957,20 @@ class DBMerge:
             self.tracking_record, result = self.tracker.exec_merge(
                 self, delete_condition=delete_condition, source_condition=source_condition,
                 update_condition=update_condition, insert_condition=insert_condition,
-                commit_all_steps=commit_all_steps, chunk_size=chunk_size, bulk_load=bulk_load)
+                commit_all_steps=commit_all_steps, chunk_size=chunk_size, bulk_load=bulk_load, retry_count=retry_count)
             return result
         return self._exec(delete_condition, source_condition, update_condition, insert_condition,
-                          commit_all_steps, chunk_size, bulk_load)
+                          commit_all_steps, chunk_size, bulk_load, retry_count)
 
     def _exec(self, delete_condition=None, source_condition=None, update_condition=None,
-              insert_condition=None, commit_all_steps=None, chunk_size=None, bulk_load=None):
+              insert_condition=None, commit_all_steps=None, chunk_size=None, bulk_load=None, retry_count=None):
         if self.merge_finished:
             raise IncorrectParameter(f'Merge exec already finished on table {self.table_full_name}')
         if self._borrowed_connection and (self.conn.closed or self.conn.invalidated):
             raise IncorrectParameter('con must stay open and valid until DBMerge finishes')
 
         # Explicit execution arguments override the defaults supplied at construction.
+        self.retry_count = self._retry_count if retry_count is None else self._resolve_retry_count(retry_count)
         if self._external_transaction:
             if commit_all_steps is not None:
                 raise IncorrectParameter('commit_all_steps is not supported in an external transaction')
@@ -1052,15 +1060,27 @@ class DBMerge:
 
 
     def _execute_steps(self, commit_all_steps: bool) -> mergeResult:
-        # CockroachDB's retry replaces the session, which is not ours to replace with con=.
-        if not self._borrowed_connection:
+        if self.retry_count:
             if hook := self._dialect_hook('execute_merge'):
                 return hook(self, lambda: self._exec_steps(commit_all_steps))
         return self._exec_steps(commit_all_steps)
 
 
+    def _reset_statistics(self):
+        # Preserve the input size used by in-memory loaders. SQL sources recount on load.
+        if self.source_table is not None:
+            self.total_row_count = 0
+        self.inserted_row_count = self.updated_row_count = self.deleted_row_count = 0
+        self.total_time = self.temp_insert_time = self.insert_time = self.update_time = self.delete_time = 0
+        self.insert_sql = self.update_sql = self.delete_sql = ''
+        if self._changes is not None:
+            self._changes.inserted.clear()
+            self._changes.updated.clear()
+            self._changes.deleted.clear()
+
     def _exec_steps(self, commit_all_steps: bool) -> mergeResult:
         """Run merge steps without validation or connection cleanup (for dialect retry hooks)."""
+        self._retry_phase = 'STAGING'
         if self.dry_run:
             logger.info('Dry run for "%s": loading staging table "%s".',
                         self.table_full_name, self.temp_table.fullname)
@@ -1074,12 +1094,16 @@ class DBMerge:
             self.total_row_count = self.conn.scalar(select(func.count()).select_from(self.temp_table))
             logger.info('Dry run for "%s": staged %s rows (%s); evaluating candidates against the unchanged target.',
                         self.table_full_name, self.total_row_count, format_ms(self.temp_insert_time))
+            self._retry_phase = 'UPDATE'
             self._update_not_matching_data()
+            self._retry_phase = 'INSERT'
             self._insert_missing_data()
             if self.delete_mode in ('delete', 'signal'):
+                self._retry_phase = 'DELETE'
                 self._delete_rows()
                 delete_msg = f'would delete {self.deleted_row_count} ({format_ms(self.delete_time)})'
             elif self.delete_mode == 'mark':
+                self._retry_phase = 'MARK'
                 self._mark_rows_missing_in_source()
                 delete_msg = f'would mark as deleted {self.deleted_row_count} ({format_ms(self.delete_time)})'
             else:
@@ -1092,20 +1116,24 @@ class DBMerge:
             return self._result()
         data_msg = f'Temp data: {self.total_row_count} rows ({format_ms(self.temp_insert_time)})'
         if commit_all_steps:
+            self._retry_phase = 'COMMIT'
             self.conn.commit()
 
+        self._retry_phase = 'UPDATE'
         self._prepare_write()
         self._update_not_matching_data()
         updated_msg = f'Updated: {self.updated_row_count} rows ({format_ms(self.update_time)})'
         if commit_all_steps:
             self._commit_target_changes()
 
+        self._retry_phase = 'INSERT'
         self._prepare_write()
         self._insert_missing_data()
         inserted_msg = f'Inserted: {self.inserted_row_count} rows ({format_ms(self.insert_time)})'
         if commit_all_steps:
             self._commit_target_changes()
 
+        self._retry_phase = 'MARK' if self.delete_mode == 'mark' else 'DELETE'
         self._prepare_write()
         if self.delete_mode in ('delete', 'signal'):
             self._delete_rows()
@@ -1119,6 +1147,7 @@ class DBMerge:
 
         if not self._external_transaction:
             self._commit_target_changes()
+        self._retry_phase = 'LEASE'
         self._check_lease()
         self.total_time = self.temp_insert_time + self.insert_time + self.update_time + self.delete_time
         logger.info(f'Merged data into table "{self.table_full_name}". ' + ', '.join(
@@ -1565,6 +1594,7 @@ class DBMerge:
 
     def _commit_target_changes(self):
         # Lock and verify the exact acquisition on the writer's connection.
+        self._retry_phase = 'COMMIT'
         # A stale token or timeout must roll back DML, not fail only after commit.
         handle = self._local_lease_handle()
         if handle is not None:
