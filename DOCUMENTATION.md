@@ -34,6 +34,7 @@ Supply exactly one input: `data`, `source_table_name`, or `source_query`.
 - **`tracker`** *(MergeTracker | None, optional)*: Caller-owned journal. `None` disables tracking. Construct and close it with a context manager; see [tracking and leases](#optional-merge-tracking-and-leases).
 - **`lease_options`** *(LeaseOptions | None, optional)*: Enable an execution lease; requires `tracker`. A busy lease or acquisition timeout raises `LeaseBusy` from `exec()`. Constructor DDL is outside this lease.
 - **`lease_handle`** *(LeaseHandle | None, optional)*: Borrow an existing acquisition, usually `ctx.lease_handle` in a mart callback. Requires `tracker`; do not also supply `lease_options`.
+  With a local journal, leased writes require transactions and recheck ownership before each target commit. Use `commit_all_steps=False` to roll back all target DML together on loss. External journals cannot protect a destination commit. See [leases](TRACKING_AND_MARTS.md#leases).
 - **`use_safe_border`** *(bool, optional)*: Default `False`. Protect target rows at/after the destination's safe boundary from updates and marks. Requires `tracker`, a timestamp `merged_on_field`, and `delete_mode='no'` or `'mark'`; missing keys can still be inserted. See [tracking and marts](TRACKING_AND_MARTS.md).
 - **`engine`** *(sqlalchemy.engine.Engine | clickhouse_connect client)*: The SQLAlchemy engine connected to your database. Tested with PostgreSQL, MariaDB/MySQL, SQLite, MS SQL, CockroachDB, DuckDB, ClickHouse and Oracle — [COMPATIBILITY.md](COMPATIBILITY.md) lists the drivers and versions. For ClickHouse it may also be a clickhouse-connect client — see [ClickHouse](#clickhouse). Oracle support has limitations — see [ORACLE.md](ORACLE.md).
 - **`con`** *(Engine | Connection, optional, keyword-only)*: Alternative to `engine`. Supply exactly one. Use `engine=` for ordinary merges; use [`con=` with an open SQLAlchemy connection](#using-an-existing-connection) when you need a specific session or want to use your own transaction.
@@ -61,10 +62,13 @@ Supply exactly one input: `data`, `source_table_name`, or `source_query`.
   ```
 
   The difference from `skip_update_fields` is what happens when the row does change: skipped-update columns are still not written and keep their inserted value, skipped-compare columns are written.
+- **`force_update`** *(bool, keyword-only, default `False`)*: Update every eligible key match without comparing values. Use this to refresh `merged_on_field` on an identical replay, even for key-only input. `skip_compare_fields` has no effect in this mode. `skip_update_fields`, `inserted_on_field`, `update_condition`, safe borders, lease checks and delete signals still apply. With no writable fields, managed mark or merge timestamp there is no update. Inserts and missing-row handling do not change.
+
+  Forced updates count as updates, including in preview and `returning`. They can fire triggers, generate extra writes and notify tracked consumers. ClickHouse writes a new version; its normal version ordering still applies. Timestamp precision is unchanged, so two writes may get the same timestamp.
 - **`key`** *(list | None, optional)*: Column names that uniquely identify each source and target row. If omitted, DBMerge uses the existing target's primary key (`ORDER BY` on ClickHouse). Supply it when creating a target, even if the source table has a key of its own.
 
   The key is always supplied by your data, so a key column DBMerge creates is never a generated one: no `AUTO_INCREMENT`, `SERIAL` or `IDENTITY`. If you want the database to generate surrogate ids, add that column to your schema yourself — it is not part of the merge key.
-- **`data_types`** *(dict[str, types.TypeEngine] | None, optional)*: A dictionary mapping column names to SQLAlchemy data types (e.g., `{'Name': String(100)}`). Used when creating missing tables or columns. If omitted, data types are auto-detected from the source data.
+- **`data_types`** *(dict[str, types.TypeEngine] | None, optional)*: A dictionary mapping target column names to SQLAlchemy types. DBMerge creates declared columns even when the current batch omits them. For example, `data=[{'id': 1}]` with `key=['id']` and `data_types={'name': String(100)}` creates both columns. A missing `name` is not compared or updated and allows an INSERT default; an explicit `name=None` supplies SQL NULL. Managed columns retain their normal behavior and `delete_signal_field` stays staging-only. Existing column types do not change. `can_create_table` and `can_create_columns` still control DDL. Undeclared source types are inferred as before.
 
   A type given here is authoritative: it is used exactly as written and is never substituted, even when the engine then refuses to create a column from it. Types that were auto-detected instead are adapted to the target engine where the generic type would not work — on MySQL/MariaDB a string of unknown length becomes `LONGTEXT`, on MySQL/MariaDB/MS SQL/DuckDB a number of unknown precision becomes a double (DuckDB would round it to three decimal places), and on MySQL/MariaDB/MS SQL a datetime keeps its microseconds.
 
@@ -129,7 +133,7 @@ Call `exec()` once per merge. After execution completes or fails during the merg
 
 **Execution Workflow:**
 1. Inserts the source data into the temporary staging table.
-2. **Update:** Updates existing rows in the target table where field values differ from the temporary table.
+2. **Update:** Updates eligible matching rows when values differ, or on every match with `force_update=True`.
 3. **Insert:** Copies rows from the temporary table to the target table that do not currently exist.
 4. **Delete / Mark (opt-in):** Deletes or marks target rows whose keys are absent from staging, or deletes explicitly signalled keys in `signal` mode, subject to `delete_condition` if supplied.
 
@@ -189,7 +193,7 @@ with DBMerge(data=data, engine=engine, table_name="YourTable") as merge:
   aliases and nested `IN`/`EXISTS` queries remain supported. Use `delete_condition`
   with `merge.table` to limit destination deletions. Staging DDL may already have
   occurred in the constructor. This validation is not a guarantee of correct filter semantics.
-- **`update_condition`** *(ColumnElement, optional)*: An SQLAlchemy binary expression added to the `WHERE` clause of the update phase. A target row is updated only when it differs from the source **and** satisfies this condition. Build it on `merge.table` (target) and `merge.temp_table` (staging).
+- **`update_condition`** *(ColumnElement, optional)*: An SQLAlchemy binary expression added to the `WHERE` clause of the update phase. A target row must satisfy this condition even with `force_update=True`. Build it on `merge.table` (target) and `merge.temp_table` (staging).
 - **`insert_condition`** *(ColumnElement, optional)*: An SQLAlchemy binary expression added to the `WHERE` clause of the insert phase. A source row missing from the target is inserted only when it also satisfies this condition. Build it on `merge.temp_table` (the row being inserted); to inspect other target rows use a correlated `EXISTS` over `merge.table.alias()`.
 - **`commit_all_steps`** *(bool | None, optional)*: `None` uses the constructor setting (normally `True`). If `True`, the staging load and each target phase commit separately. If `False`, a transactional backend commits the data once after all phases complete. Pass a boolean, not a string such as `'false'`.
 

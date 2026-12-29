@@ -276,6 +276,12 @@ def check_table(merge: DBMerge):
     # Columns ClickHouse computes itself can not be written. A source table built like the target has them
     # too, and their values are what the target computes anyway, so they are left out, as on the other
     # engines; data that brings them is refused.
+    # Computed columns are omitted from reflection but already exist. A type
+    # declaration alone is not an attempt to write them.
+    for f in info['computed_columns']:
+        if f not in merge.data_fields and f in merge.given_data_types and f not in (
+                merge.merged_on_field, merge.inserted_on_field, merge.delete_mark_field):
+            merge.new_fields.pop(f, None)
     computed = [f for f in merge.new_fields if f in info['computed_columns']]
     if computed and merge.source_table is not None:
         logger.info(f'Columns {computed} are computed by ClickHouse in table "{table_name}", '
@@ -510,17 +516,11 @@ def insert_changed_rows(merge: DBMerge):
     staging = merge.temp_table.alias('s')
     current = _current_rows(merge)
 
-    # The same rules as in the generic flow: skip_compare_fields are written but not compared, and a row
-    # marked as deleted that came back is picked up to reset the mark.
-    differences = [_differs(current.c[c], staging.c[c]) for c in non_key_cols if c not in merge.skip_compare_fields]
-    if manage_mark_reset:
-        mark = current.c[merge.delete_mark_field]
-        differences.append(or_(mark != literal(merge.delete_mark_active_value), mark.is_(None)))
-    if not differences:
+    where = merge._update_predicate(current, staging, non_key_cols, manage_mark_reset, _differs)
+    if where is None:
         merge.insert_time = time.perf_counter() - start_time
         return
 
-    where = or_(*differences)
     if merge.delete_signal_field is not None:
         where = and_(where, merge._without_delete_signal(staging))
     if merge.update_condition is not None:

@@ -13,6 +13,22 @@ from dbmerge import DBMerge, IncorrectParameter, MergeChanges, MergeTracker
 from dbmerge._dry_run import DRY_RUN_DIALECTS, RETURNING_DIALECTS
 
 
+@pytest.mark.parametrize('engine_name', [name for name, url in engines.items()
+                                        if make_url(url).get_backend_name() in RETURNING_DIALECTS])
+@pytest.mark.parametrize('mode', ['keys', 'rows'])
+def test_force_update_preview_and_returning(target, mode):
+    engine, name, schema = target
+    data = [dict(id=1, qty=10), dict(id=2, qty=20)]
+    with DBMerge(engine, name, data, schema=schema, key=['id']) as seed:
+        seed.exec()
+    for preview in (True, False):
+        with DBMerge(engine, name, data, schema=schema, key=['id'], dry_run=preview,
+                     returning=mode, force_update=True) as merge:
+            result = merge.exec(update_condition=merge.table.c.id == 1)
+        assert result.updated_row_count == 1
+        assert result.changes.updated == ([data[0]] if mode == 'rows' else [{'id': 1}])
+
+
 def _target_snapshot(engine, table):
     # Read the physical table on a separate checkout, with table.* so an
     # unexpected ALTER is visible as well as inserted, updated or deleted rows.
@@ -182,6 +198,84 @@ def sqlite_engine():
     engine.dispose()
 
 
+@pytest.mark.parametrize('engine_name', list(engines))
+def test_declared_columns_in_sparse_batches(target):
+    engine, name, schema = target
+    opts = dict(engine=engine, table_name=name, schema=schema, key=['id'])
+    types = {'qty': Integer(), 'label': String(40)}
+    for preview in (True, False):
+        with DBMerge(**opts, data=[dict(id=1, deleted=1)], data_types=types, dry_run=preview) as merge:
+            assert set(merge.table.c.keys()) == {'id', 'deleted', 'qty', 'label'}
+            assert set(merge._staging_fields) == {'id', 'deleted'}
+            if preview:
+                assert set(merge.schema_plan.columns) == set(merge.table.c.keys())
+            assert merge.exec().inserted_row_count == 1
+        assert inspect(engine).has_table(name, schema) == (not preview)
+    with DBMerge(**opts, data=[dict(id=1, qty=42, label='keep')]) as merge:
+        merge.exec()
+    types['extra'] = Integer()
+    for preview in (True, False):
+        with DBMerge(**opts, data={'id': [1], 'deleted': [1]}, data_types=types,
+                     force_update=True, dry_run=preview) as merge:
+            if preview:
+                assert set(merge.schema_plan.columns) == {'extra'}
+            result = merge.exec()
+            assert result.updated_row_count == 1
+            if not preview:
+                assert set(result.added_fields) == {'extra'}
+    with DBMerge(**opts, data=[dict(id=1, qty=None)], data_types=types) as merge:
+        assert merge.exec().updated_row_count == 1
+        table = merge.table
+    with engine.connect() as conn:
+        assert conn.execute(select(table.c.qty, table.c.label, table.c.extra)).one() == (None, 'keep', None)
+
+
+@pytest.mark.parametrize('source', ['pandas', 'polars', 'table'])
+def test_sparse_declarations_do_not_change_source(sqlite_engine, source):
+    rows = {'id': [1], 'qty': [10]}
+    if source == 'table':
+        with DBMerge(sqlite_engine, 'incoming', rows, key=['id']) as seed:
+            seed.exec()
+        args = dict(source_table_name='incoming')
+    else:
+        args = dict(data=pytest.importorskip(source).DataFrame(rows))
+    for first in (True, False):
+        with DBMerge(sqlite_engine, 'facts', key=['id'], data_types={'note': String(40)}, **args) as merge:
+            assert 'note' in merge.table.c and 'note' not in merge.data_fields
+            result = merge.exec()
+            assert result.inserted_row_count == int(first)
+            assert result.updated_row_count == 0
+
+
+def test_declaration_does_not_supply_missing_key(sqlite_engine):
+    from dbmerge import NoKeyError
+    with pytest.raises(NoKeyError, match='not found in data'):
+        DBMerge(sqlite_engine, 'facts', [dict(qty=1)], key=['id'], data_types={'id': Integer()})
+    assert not inspect(sqlite_engine).has_table('facts')
+
+
+def test_declarations_respect_ddl_and_signal(sqlite_engine):
+    opts = dict(engine=sqlite_engine, table_name='items', key=['id'], data=[dict(id=1, remove=0)],
+                delete_mode='signal', delete_signal_field='remove')
+    with DBMerge(**opts, data_types={'remove': Integer(), 'qty': Integer()}) as merge:
+        assert set(merge.table.c.keys()) == {'id', 'qty'}
+        merge.exec()
+    for preview in (True, False):
+        with DBMerge(**opts, data_types={'extra': Integer()}, can_create_columns=False, dry_run=preview) as merge:
+            if preview:
+                assert merge.schema_plan.skipped_columns == ('extra',)
+            assert not merge.exec().added_fields
+    assert 'extra' not in Table('items', MetaData(), autoload_with=sqlite_engine).c
+
+
+def test_declared_column_preserves_server_default(sqlite_engine):
+    with sqlite_engine.begin() as conn:
+        conn.exec_driver_sql('CREATE TABLE facts (id INTEGER PRIMARY KEY, qty INTEGER DEFAULT 17)')
+    with DBMerge(sqlite_engine, 'facts', source_query=select(literal(1).label('id')),
+                 data_types={'qty': String(8), 'extra': Integer()}, returning='rows') as merge:
+        assert merge.exec().changes.inserted == [dict(id=1, qty=17, extra=None)]
+
+
 def test_preview_failure_cleans_staging_and_does_not_create_target(sqlite_engine, caplog):
     engine = sqlite_engine
     caplog.set_level('INFO', logger='dbmerge')
@@ -327,6 +421,47 @@ def test_preview_tracks_neither_writes_nor_leases(tmp_path):
             assert merge.exec().inserted_row_count == 1
     assert not inspect(engine).has_table('facts')
     engine.dispose()
+
+
+@pytest.mark.parametrize('backend', ['oracle', 'clickhouse'])
+def test_force_update_dialect_sql_skips_comparisons(sqlite_engine, monkeypatch, backend):
+    from types import SimpleNamespace
+    from sqlalchemy.dialects import oracle as oracle_sql
+
+    def unexpected_comparison(*args):
+        pytest.fail('forced updates must not build value comparisons')
+
+    with DBMerge(sqlite_engine, 'facts', [dict(id=1, qty=10)], key=['id'], force_update=True) as merge:
+        merge.update_condition = merge.table.c.id > 0
+        if backend == 'oracle':
+            from dbmerge import oracle
+            with monkeypatch.context() as patch:
+                patch.setattr(oracle, 'differs', unexpected_comparison)
+                patch.setattr(merge, 'conn', SimpleNamespace(dialect=oracle_sql.dialect()))
+                patch.setattr(merge, '_execute_dml', lambda statement: 1)
+                oracle.insert_changed_rows(merge)
+        else:
+            pytest.importorskip('clickhouse_connect')
+            from dbmerge import clickhouse
+            monkeypatch.setattr(clickhouse, '_differs', unexpected_comparison)
+            merge.ch_dialect = clickhouse.ClickHouseDialect(paramstyle='pyformat')
+            monkeypatch.setattr(clickhouse, '_insert', lambda m, stmt: (str(clickhouse._compile(m, stmt)), 1))
+            clickhouse.insert_changed_rows(merge)
+        assert ' > ' in merge.update_sql
+        assert merge.updated_row_count == 1
+
+
+def test_force_update_filtered_source_and_delete(sqlite_engine):
+    rows = [dict(id=i, qty=1) for i in (1, 2, 3)]
+    for name in ('facts', 'incoming'):
+        with DBMerge(sqlite_engine, name, rows, key=['id']) as merge:
+            merge.exec()
+    with DBMerge(sqlite_engine, 'facts', source_table_name='incoming', force_update=True,
+                 delete_mode='delete', returning='keys') as merge:
+        result = merge.exec(source_condition=merge.source_table.c.id < 3,
+                            update_condition=merge.table.c.id != 2)
+    assert result.changes.updated == [{'id': 1}]
+    assert result.changes.deleted == [{'id': 3}]
 
 
 def test_preview_conditions_observe_unchanged_target(sqlite_engine):

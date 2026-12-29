@@ -27,6 +27,7 @@ semantics follow the engine's datetime handling.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from contextvars import ContextVar
 
 import os
@@ -71,7 +72,7 @@ def _heartbeat_engine(engine: Engine) -> Engine:
     """Independent pool, preserving the original pool's connection creator/configuration."""
     if engine.dialect.name == "sqlite" and engine.url.database in (None, "", ":memory:"):
         raise IncorrectParameter("Background tracking requires file-backed SQLite, not :memory:")
-    return create_engine(engine.url, pool=engine.pool.recreate())
+    return create_engine(engine.url, pool=engine.pool.recreate(), hide_parameters=engine.hide_parameters)
 
 
 def _instance_owner(name: str) -> str:
@@ -242,6 +243,7 @@ class MergeTracker:
         self._lease = None
         self._owns_heartbeat_engine = heartbeat_engine is None
         self._mart_scope = ContextVar('dbmerge_mart_scope', default=None)
+        self._execution_handle = ContextVar('dbmerge_execution_handle', default=None)
         self.heartbeat_engine = heartbeat_engine or _heartbeat_engine(engine)
 
     # ------------------------------------------------------------------ context manager
@@ -263,14 +265,19 @@ class MergeTracker:
         Consumer watermarks belong to MartLoop, not writes.
         New operations are rejected once close() starts; close waits for active operations.
         """
+        with self._active_operation():
+            return self._exec(operation, destination=destination, scope=scope,
+                              lease_options=lease_options, lease_handle=lease_handle)
+
+    @contextmanager
+    def _active_operation(self):
         with self._idle:
             if self._closing or self._closed.is_set():
                 raise IncorrectParameter("Cannot execute an operation with a closing tracker")
             thread_id = threading.get_ident()
             self._active[thread_id] = self._active.get(thread_id, 0) + 1
         try:
-            return self._exec(operation, destination=destination, scope=scope,
-                              lease_options=lease_options, lease_handle=lease_handle)
+            yield
         finally:
             with self._idle:
                 self._active[thread_id] -= 1
@@ -318,19 +325,23 @@ class MergeTracker:
         lease_name = None
         if lease_options is not None:
             lease_name = _lease_name(destination_schema, table_name, lease_options.scope)
-            if not self._acquire_lease(lease_name, wait=lease_options.wait_lease,
-                                       timeout=lease_options.wait_timeout,
-                                       interval=lease_options.wait_interval):
+            lease_handle = self._acquire_lease(lease_name, wait=lease_options.wait_lease,
+                                               timeout=lease_options.wait_timeout,
+                                               interval=lease_options.wait_interval)
+            if not lease_handle:
                 from .lease import LeaseBusy
                 raise LeaseBusy('Cannot execute tracked write: its lease is busy or acquisition timed out')
         try:
-            if lease_name is not None:
-                lease_handle = self._get_lease().handle(lease_name)
             if lease_handle is not None:
                 lease_handle.check()
             row_id, started_at = self._begin(table_name, destination_schema, scope)
             try:
-                result = operation()
+                # Pass the exact acquisition to exec_merge, never a later hold of the same name.
+                current = self._execution_handle.set(lease_handle)
+                try:
+                    result = operation()
+                finally:
+                    self._execution_handle.reset(current)
                 if lease_handle is not None:
                     lease_handle.check()
                 changed = not (result is False or isinstance(result, Number) and result == 0)
@@ -344,7 +355,7 @@ class MergeTracker:
                                 changed=changed, watermark=None, scope=scope), result)
         finally:
             if lease_name is not None:
-                self._release_lease(lease_name)
+                self._release_lease(lease_handle)
 
     def exec_merge(self, merge, *, scope: str | None = None,
                    lease_options=None, lease_handle=None, **exec_kwargs):
@@ -387,13 +398,9 @@ class MergeTracker:
         def execute_merge():
             nonlocal merge_result
             execute = merge._exec if bound_tracker is not None else merge.exec
-            active_handle = lease_handle
-            if lease_options is not None:
-                active_handle = self._get_lease().handle(_lease_name(
-                    getattr(merge, 'schema', None) or '', table_name, lease_options.scope))
             if hasattr(merge, '_execution_tracker'):
                 merge._execution_tracker = self
-                merge._execution_lease_handle = active_handle
+                merge._execution_lease_handle = self._execution_handle.get()
             try:
                 merge_result = execute(**exec_kwargs)
             finally:
@@ -798,6 +805,50 @@ class MergeTracker:
 
     # ------------------------------------------------------------------ lease
 
+    @contextmanager
+    def lease(self, name: str, *, wait_lease: bool = False, wait_timeout: float | None = None,
+              wait_interval: float = 30.0):
+        """Hold a named resource across writes; yield a borrowed LeaseHandle or raise LeaseBusy.
+
+        Pass the handle explicitly to writes. Normal exit checks ownership; cleanup releases
+        only this acquisition. Use handle.guard_progress(conn) to fence a final transaction.
+        """
+        from .dbmerge import LeaseOptions
+        from .lease import LEASE_PREFIX, LeaseBusy
+        if not isinstance(name, str) or not name.strip() or len(LEASE_PREFIX + name) > 255:
+            raise IncorrectParameter('lease name must be a non-empty string of at most 249 characters')
+        options = LeaseOptions(wait_lease=wait_lease, wait_timeout=wait_timeout, wait_interval=wait_interval)
+        with self._active_operation():
+            handle = self._acquire_lease(name, wait=options.wait_lease, timeout=options.wait_timeout,
+                                         interval=options.wait_interval)
+            if handle is None:
+                raise LeaseBusy(f'Lease {name!r} is busy or acquisition timed out')
+            try:
+                handle.check()
+                yield handle
+                handle.check()
+            finally:
+                self._release_lease(handle)
+
+    def active_leases(self, prefix: str = '') -> set[str]:
+        """Snapshot of live ordinary lease names across owners, using this tracker's TTL.
+
+        The prefix is literal, not a LIKE pattern. The result is not proof of ownership.
+        """
+        from .lease import LEASE_PREFIX, MART_LEASE_PREFIX, _lease_cutoff
+        if not isinstance(prefix, str):
+            raise IncorrectParameter('lease prefix must be a string')
+        t = self.table.c
+        with self._active_operation(), self.engine.connect() as conn:
+            cutoff = _lease_cutoff(self.engine, self.heartbeat_ttl)
+            rows = conn.scalars(select(t.table_name).where(
+                or_(t.row_kind == 'lease', t.row_kind.is_(None)),
+                t.table_name.startswith(LEASE_PREFIX + prefix, autoescape=True),
+                ~t.id.startswith(MART_LEASE_PREFIX, autoescape=True),
+                t.owner.is_not(None), t.heartbeat_at >= cutoff))
+            # Some database collations and SQLite LIKE are case-insensitive.
+            return {key[len(LEASE_PREFIX):] for key in rows if key.startswith(LEASE_PREFIX + prefix)}
+
     def _get_lease(self):
         """The lease manager behind lease_options, created lazily to avoid a circular import."""
         with self._lock:
@@ -808,14 +859,13 @@ class MergeTracker:
                                     heartbeat_engine=self.heartbeat_engine)
             return self._lease
 
-    def _acquire_lease(self, name, *, wait, timeout, interval) -> bool:
+    def _acquire_lease(self, name, *, wait, timeout, interval):
         """Claim the per-table lease, optionally waiting for another holder to release it."""
         lease = self._get_lease()
         lease.ensure(name)
-        if lease.acquire(name):
-            return True
-        if not wait:
-            return False
+        handle = lease.acquire_handle(name)
+        if handle is not None or not wait:
+            return handle
         logger.info('Waiting for the lease of "%s" (held by %s); checking every %.1fs',
                     name, self._lease_owner(name) or "an unknown process", interval)
         started = time.monotonic()
@@ -825,17 +875,17 @@ class MergeTracker:
                 next_check = min(next_check, started + timeout)
             while time.monotonic() < next_check:
                 if self._closing or self._closed.wait(max(0, min(0.1, next_check - time.monotonic()))):
-                    return False
+                    return None
             if self._closing:
-                return False
-            if lease.acquire(name):
-                logger.info('Lease of "%s" acquired after %.1fs', name,
-                            time.monotonic() - started)
-                return True
+                return None
+            handle = lease.acquire_handle(name)
+            if handle is not None:
+                logger.info('Lease of "%s" acquired after %.1fs', name, time.monotonic() - started)
+                return handle
             if timeout is not None and time.monotonic() - started >= timeout:
                 logger.warning('Timed out waiting for the lease of "%s" after %.1fs',
                                name, time.monotonic() - started)
-                return False
+                return None
 
     def _lease_owner(self, name):
         """The current holder of a lease key, for diagnostics."""
@@ -843,8 +893,8 @@ class MergeTracker:
             return conn.scalar(select(self.table.c.owner)
                                .where(self._get_lease()._row_condition(name)))
 
-    def _release_lease(self, name) -> None:
-        self._get_lease().release(name)
+    def _release_lease(self, handle) -> None:
+        self._get_lease().release(handle.name, token=handle.token)
 
     # ------------------------------------------------------------------ internals
 

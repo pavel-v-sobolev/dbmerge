@@ -60,6 +60,10 @@ def test_signal_merge(engine_name, source):
             assert conn.execute(statement).all() == [(2, 10), (3, 20), (4, 10), (5, 20), (7, 20)]
         with DBMerge(engine, target, schema=schema, **kwargs, **SIGNAL) as merge:
             assert merge.exec(delete_condition=merge.table.c.id != 2).deleted_row_count == 0
+        with DBMerge(engine, target, schema=schema, **kwargs, **SIGNAL, force_update=True) as merge:
+            result = merge.exec(delete_condition=merge.table.c.id != 2)
+            # Only keys 3, 5 and 7 are live. A blocked signal is not an update.
+            assert (result.updated_row_count, result.deleted_row_count) == (3, 0)
     finally:
         if source != 'data':
             drop_table_if_exists(engine, incoming, schema=schema)

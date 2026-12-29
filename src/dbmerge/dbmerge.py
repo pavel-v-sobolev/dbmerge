@@ -24,7 +24,7 @@ import logging
 from datetime import datetime, date
 from dataclasses import dataclass, field
 
-from sqlalchemy import inspect, and_, or_, not_, insert, select, update, delete, exists, literal, literal_column
+from sqlalchemy import inspect, and_, or_, not_, insert, select, update, delete, exists, literal, literal_column, true
 from sqlalchemy import Connection, Engine, Table, MetaData, Column, ColumnElement
 from sqlalchemy import String, Text, Integer, BigInteger, Numeric, Double, Boolean, DateTime, Date, Time, JSON, Uuid, LargeBinary
 from sqlalchemy import types, dialects, func, schema
@@ -300,7 +300,8 @@ class DBMerge:
                  con: Engine | Connection | None = None,
                  dry_run: bool = False,
                  returning: Literal['keys', 'rows'] | None = None,
-                 delete_signal_field: str | None = None) -> None:
+                 delete_signal_field: str | None = None,
+                 force_update: bool = False) -> None:
         """
         Init function prepares the database and internal structures before the merge operation.
         
@@ -371,8 +372,13 @@ class DBMerge:
                 updated only when some other column differs; then these columns are written together with the rest.
                 Use it for a column that gets a new value on every load (a load id, an import timestamp) and 
                 would otherwise make every row look modified.
+            force_update (bool): Update eligible matching rows without comparing values, even if only
+                merged_on_field can be written. Does not bypass skip_update_fields or write guards.
+                Defaults to False.
             key (list | None, optional): List of column names serving as the unique key to compare source and target tables. If omitted, uses the target table's Primary Key.
-            data_types (dict[str, types.TypeEngine] | None, optional): Dictionary mapping column names to SQLAlchemy data types. Used when creating missing tables or columns.
+            data_types (dict[str, types.TypeEngine] | None, optional): Target column declarations. Missing columns
+                are created even when absent from the input, subject to DDL permissions. Declarations alone
+                do not supply values for comparison or writes. The delete signal remains staging-only.
                 A type given here is authoritative: it is used as written and never substituted, even if the engine then
                 refuses to create a column from it. Auto-detected types are adapted to the target engine instead, where
                 the generic type would not work (on MySQL/MariaDB a string of unknown length becomes LONGTEXT; on
@@ -417,6 +423,9 @@ class DBMerge:
         
 
         engine, con = self._resolve_connectable(engine, con)
+        if not isinstance(force_update, bool):
+            raise IncorrectParameter('force_update must be a bool')
+        self.force_update = force_update
         if not isinstance(dry_run, bool):
             raise IncorrectParameter('dry_run must be a bool')
         if returning is not None and (not isinstance(returning, str) or returning not in ('keys', 'rows')):
@@ -1089,13 +1098,13 @@ class DBMerge:
         self._update_not_matching_data()
         updated_msg = f'Updated: {self.updated_row_count} rows ({format_ms(self.update_time)})'
         if commit_all_steps:
-            self.conn.commit()
+            self._commit_target_changes()
 
         self._prepare_write()
         self._insert_missing_data()
         inserted_msg = f'Inserted: {self.inserted_row_count} rows ({format_ms(self.insert_time)})'
         if commit_all_steps:
-            self.conn.commit()
+            self._commit_target_changes()
 
         self._prepare_write()
         if self.delete_mode in ('delete', 'signal'):
@@ -1109,7 +1118,7 @@ class DBMerge:
             self.delete_time = 0
 
         if not self._external_transaction:
-            self.conn.commit()
+            self._commit_target_changes()
         self._check_lease()
         self.total_time = self.temp_insert_time + self.insert_time + self.update_time + self.delete_time
         logger.info(f'Merged data into table "{self.table_full_name}". ' + ', '.join(
@@ -1305,6 +1314,12 @@ class DBMerge:
         inserted_on_field = self.inserted_on_field
         if inserted_on_field is not None and inserted_on_field not in existing_fields:
             self.new_fields[inserted_on_field]=DateTime()
+
+        # A sparse batch can declare the full target schema without supplying
+        # NULLs for omitted fields. Only data_fields drives source values.
+        for name, kind in self.given_data_types.items():
+            if name != self.delete_signal_field and name not in existing_fields:
+                self.new_fields[name] = kind
 
 
     def _leave_out_computed_fields(self):
@@ -1528,17 +1543,33 @@ class DBMerge:
         if self.merged_on_field or self.inserted_on_field:
             self._audit_time = tracker._db_now()
 
-    def _apply_lease_conditions(self):
+    def _local_lease_handle(self):
+        handle = self._execution_lease_handle or self.lease_handle
         tracker = self._execution_tracker or self.tracker
-        if tracker is None:
+        if handle is not None and tracker is not None and (
+                tracker.engine is self.engine or tracker.engine.url == self.engine.url):
+            return handle
+        return None
+
+    def _apply_lease_conditions(self):
+        handle = self._local_lease_handle()
+        if handle is None:
             return
-        if tracker.engine is self.engine or tracker.engine.url == self.engine.url:
-            handle = self._execution_lease_handle or self.lease_handle
-            if handle is not None:
-                guard = handle.sql_condition()
-                for attr in ('update_condition', 'insert_condition', 'delete_condition'):
-                    condition = getattr(self, attr)
-                    setattr(self, attr, and_(condition, guard) if condition is not None else guard)
+        if (self.conn.get_execution_options().get('isolation_level') == 'AUTOCOMMIT'
+                or getattr(self.conn.connection.dbapi_connection, 'autocommit', False) is True):
+            raise IncorrectParameter('A local lease requires transactional writes, not AUTOCOMMIT')
+        guard = handle.sql_condition()
+        for attr in ('update_condition', 'insert_condition', 'delete_condition'):
+            condition = getattr(self, attr)
+            setattr(self, attr, and_(condition, guard) if condition is not None else guard)
+
+    def _commit_target_changes(self):
+        # Lock and verify the exact acquisition on the writer's connection.
+        # A stale token or timeout must roll back DML, not fail only after commit.
+        handle = self._local_lease_handle()
+        if handle is not None:
+            handle.guard_progress(self.conn)
+        self.conn.commit()
 
     def _now(self):
         if self._audit_time is not None:
@@ -1562,8 +1593,7 @@ class DBMerge:
 
 
     def _set_new_field_type(self, field_name, field_type):
-        # A field about to be created is listed in new_fields, and - unless it is one of the
-        # automatically managed columns - also in data_fields, so both have to stay in sync.
+        # Managed and declaration-only columns are not source fields.
         self.new_fields[field_name] = field_type
         if field_name in self.data_fields:
             self.data_fields[field_name] = field_type
@@ -1953,6 +1983,25 @@ class DBMerge:
         self.delete_time = end_time - start_time  
 
 
+    def _update_predicate(self, target, source, fields, manage_mark_reset, differs):
+        """Value comparison only; callers always apply key, signal and ownership guards."""
+        if self.force_update:
+            # A timestamp alone is writable; never manufacture an empty SET or rewrite a key.
+            return true() if fields or manage_mark_reset or self.merged_on_field is not None else None
+
+        changes = []
+        for name in fields:
+            if name not in self.skip_compare_fields:
+                left, right = target.c[name], source.c[name]
+                changes.append(differs(left, right) if differs else left.is_distinct_from(right))
+        if manage_mark_reset:
+            mark = target.c[self.delete_mark_field]
+            if self.dialect_name == CLICKHOUSE_DIALECT:
+                changes.append(or_(mark != literal(self.delete_mark_active_value), mark.is_(None)))
+            else:
+                changes.append(mark.is_distinct_from(self.delete_mark_active_value))
+        return or_(*changes) if changes else None
+
     def _update_not_matching_data(self):
         if not self.dry_run and (hook := self._dialect_hook('insert_changed_rows')):
             return hook(self)
@@ -1965,8 +2014,9 @@ class DBMerge:
         # reappears, even for key-only tables that have no value columns to compare/update.
         manage_mark_reset = self.delete_mark_field is not None and not self.delete_mark_from_data
 
-        if len(non_key_cols)==0 and not manage_mark_reset:
-            # nothing to update
+        where_clause = self._update_predicate(self.table, self.temp_table, non_key_cols,
+                                              manage_mark_reset, self._dialect_hook('differs'))
+        if where_clause is None:
             self.updated_row_count = 0
             self.update_time = 0
             return
@@ -1976,37 +2026,11 @@ class DBMerge:
             join_conditions.append(self.table.c[c]==self.temp_table.c[c])
         on_clause = and_(*join_conditions)
 
-        # Columns listed in skip_compare_fields are still written (they stay in non_key_cols and in
-        # update_values below), but are left out of the comparison, so a difference in them alone
-        # does not make the row "changed" and does not get it updated.
-        where_conditions = []
-        differs = self._dialect_hook('differs')
-        for c in non_key_cols:
-            if c in self.skip_compare_fields:
-                continue
-            col = self.table.c[c]
-            temp_col = self.temp_table.c[c]
-            where_conditions.append(differs(col, temp_col) if differs else col.is_distinct_from(temp_col))
-
-        # When the flag is auto-managed (not supplied in the data), a row currently marked as
-        # deleted must be picked up for update so it gets reset back to the active value.
-        if self.delete_mark_field is not None and not self.delete_mark_from_data:
-            mark_field = self.table.c[self.delete_mark_field]
-            where_conditions.append(mark_field.is_distinct_from(self.delete_mark_active_value))
-
-        if len(where_conditions)==0:
-            # Every comparable column is skipped, so no row can ever qualify as changed.
-            self.updated_row_count = 0
-            self.update_time = 0
-            return
-
-        where_clause = or_(*where_conditions)
         if self.delete_signal_field is not None:
             where_clause = and_(where_clause, self._without_delete_signal(self.temp_table))
 
         # Optional caller-supplied guard: a target row is updated only when it also satisfies
-        # update_condition (e.g. a version guard that keeps the newest write). Rows that fail the
-        # guard drop out of this subquery, so the UPDATE below never touches them.
+        # update_condition (e.g. a version guard that keeps the newest write).
         if self.update_condition is not None:
             where_clause = and_(where_clause, self.update_condition)
 
@@ -2022,12 +2046,8 @@ class DBMerge:
             self.updated_row_count = _dry_run.count_and_record_candidates(self, 'updated', candidates, values)
             self.update_time = time.perf_counter() - start_time
             return
-        select_stmt = select(self.temp_table).join(self.table, on_clause, isouter=False).where(where_clause)
-        select_stmt = select_stmt.subquery()
 
-        update_values = {}
-        for c in non_key_cols:
-            update_values[self.table.c[c]] = select_stmt.c[c]
+        update_values = {self.table.c[c]: self.temp_table.c[c] for c in non_key_cols}
 
         if self.delete_mark_field is not None and not self.delete_mark_from_data:
             mark_field = self.table.c[self.delete_mark_field]
@@ -2037,20 +2057,13 @@ class DBMerge:
             merged_on_field = self.table.c[self.merged_on_field]
             update_values[merged_on_field]=self._now()
 
-        update_join_conditions = []
-        for c in self.key:
-            update_join_conditions.append(self.table.c[c]==select_stmt.c[c])
-        update_where_clause = and_(*update_join_conditions)
-
-
-        update_stmt = update(self.table).values(update_values).where(update_where_clause)
-
+        # Keep guards on the row being updated, not a second scan of the target:
+        # PostgreSQL READ COMMITTED must recheck them after a concurrent write.
+        # SQLAlchemy renders UPDATE ... FROM or a multi-table UPDATE per dialect.
+        update_stmt = update(self.table).values(update_values).where(on_clause, where_clause)
         self.update_sql = str(update_stmt)
-
         self.updated_row_count = self._write_target(update_stmt, 'updated')
-        
-        end_time = time.perf_counter()
-        self.update_time = end_time - start_time  
+        self.update_time = time.perf_counter() - start_time
 
 
     def _write_target(self, statement, phase) -> int:

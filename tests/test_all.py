@@ -1399,6 +1399,55 @@ def test_auto_string_length_policy(engine_name):
 
 
 @pytest.mark.parametrize("engine_name", list(engines))
+def test_force_update_field_masks(engine_name):
+    engine = make_engine(engine_name)
+    prepare_and_clean_data(engine)
+    options = dict(engine=engine, table_name='Facts', schema='target', temp_schema='tmp', key=['id'])
+    with DBMerge(**options, data=[dict(id=1, qty=1, original=7)]) as merge:
+        merge.exec()
+    with DBMerge(**options, data=[dict(id=1, qty=2, original=8)], force_update=True,
+                 skip_update_fields=['original'], skip_compare_fields=['qty']) as merge:
+        assert merge.exec().updated_row_count == 1
+    for row in [dict(id=1), dict(id=1, original=9)]:
+        with DBMerge(**options, data=[row], force_update=True, skip_update_fields=['original']) as merge:
+            assert merge.exec().updated_row_count == 0
+    table = _reflect_facts(engine)
+    with engine.connect() as conn:
+        stmt = select(table.c.qty, table.c.original)
+        assert conn.execute(_final_on_clickhouse(engine, stmt, table)).one() == (2, 7)
+
+
+@pytest.mark.parametrize('engine_name', list(engines))
+def test_update_guard_on_target_and_staging(engine_name):
+    engine = make_engine(engine_name)
+    prepare_and_clean_data(engine)
+    options = dict(engine=engine, table_name='Facts', schema='target', temp_schema='tmp', key=['id', 'part'])
+    seed = [dict(id=1, part=1, qty=3), dict(id=1, part=2, qty=5), dict(id=2, part=1, qty=6)]
+    with DBMerge(**options, data=seed) as merge:
+        merge.exec()
+
+    for force, qty in [(False, 4), (True, 5)]:
+        data = [dict(id=1, part=part, qty=qty) for part in (1, 2)]
+        with DBMerge(**options, data=data, force_update=force) as merge:
+            result = merge.exec(update_condition=merge.table.c.qty < merge.temp_table.c.qty)
+            assert result.updated_row_count == 1
+            if engine.dialect.name not in ('oracle', 'clickhousedb'):
+                # A second target scan hides the guard from PostgreSQL's row recheck.
+                assert 'SELECT' not in merge.update_sql.upper()
+
+    table = _reflect_facts(engine)
+    with engine.connect() as conn:
+        stmt = select(table.c.id, table.c.part, table.c.qty).order_by(table.c.id, table.c.part)
+        assert conn.execute(_final_on_clickhouse(engine, stmt, table)).all() == [(1, 1, 5), (1, 2, 5), (2, 1, 6)]
+
+
+@pytest.mark.parametrize('value', [None, 0, 1, 'true', []])
+def test_force_update_requires_bool(value):
+    with pytest.raises(IncorrectParameter, match='force_update must be a bool'):
+        DBMerge(create_engine('sqlite://'), 'facts', [{'id': 1}], key=['id'], force_update=value)
+
+
+@pytest.mark.parametrize("engine_name", list(engines))
 def test_skip_compare_fields_covering_every_column(engine_name):
     # When every comparable column is skipped, no row can qualify as changed and nothing is written.
     logger.debug(f'TEST SKIP COMPARE FIELDS COVERING EVERY COLUMN {engine_name}')
@@ -1489,7 +1538,7 @@ def test_reported_schema_changes(engine_name):
     engine = make_engine(engine_name)
     prepare_and_clean_data(engine)
     k = ['Shop', 'Product']
-    dt = {'Shop': String(100), 'Product': String(100), 'Note': String(100)}
+    dt = {'Shop': String(100), 'Product': String(100)}
 
     def merge_row(row, **kwargs):
         with dbmerge(engine=engine, data=[row], table_name='Facts', schema='target',
@@ -1508,6 +1557,7 @@ def test_reported_schema_changes(engine_name):
 
     # A new data column, alongside a newly requested auto-managed one: only the data column is
     # reported - the delete flag carries no source data to recompute over.
+    dt['Note'] = String(100)
     result = merge_row({'Shop': 'S', 'Product': 'A', 'Qty': 2, 'Note': 'n'},
                        merged_on_field='Merged On', inserted_on_field='Inserted On',
                        delete_mark_field='Deleted')

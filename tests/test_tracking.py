@@ -51,8 +51,33 @@ def _rows(name="a"):
     return [{"id": 1, "name": name}, {"id": 2, "name": name}]
 
 
+@pytest.mark.parametrize('key_only', [False, True])
+def test_force_update_replayed_batch_advances_only_merge_stamp(engine, tracker, key_only, monkeypatch):
+    rows = [{'id': 1}] if key_only else [{'id': 1, 'qty': 10, 'message_no': 7}]
+    options = dict(table_name='orders', key=['id'], data=rows, merged_on_field='merged_on',
+                   inserted_on_field='inserted_on', tracker=tracker)
+    first = tracker._db_now().replace(microsecond=0) - timedelta(days=2)
+    second = first + timedelta(days=1)
+    monkeypatch.setattr(tracker, '_db_now', lambda: first)
+    with _dbmerge(engine, **options) as merge:
+        assert merge.exec().inserted_row_count == 1
+    monkeypatch.setattr(tracker, '_db_now', lambda: second)
+    with _dbmerge(engine, **options) as merge:
+        assert merge.exec().updated_row_count == 0
+        assert not merge.tracking_record.changed
+    with _dbmerge(engine, **options, force_update=True) as merge:
+        assert merge.exec().updated_row_count == 1
+        assert merge.tracking_record.changed
+        assert 'IS DISTINCT FROM' not in merge.update_sql.upper()
+        with engine.connect() as conn:
+            row = conn.execute(select(merge.table)).one()
+        assert row.merged_on.replace(tzinfo=None) == second.replace(tzinfo=None)
+        assert row.inserted_on.replace(tzinfo=None) == first.replace(tzinfo=None)
+
+
+@pytest.mark.parametrize('force_update', [False, True])
 @pytest.mark.parametrize('mode', ['no', 'mark'])
-def test_inline_safe_border_protects_newer_and_equal_rows(engine, tracker, mode):
+def test_inline_safe_border_protects_newer_and_equal_rows(engine, tracker, mode, force_update):
     from unittest.mock import patch
     from sqlalchemy import DateTime
 
@@ -68,7 +93,7 @@ def test_inline_safe_border_protects_newer_and_equal_rows(engine, tracker, mode)
     with _dbmerge(engine, tracker=tracker, table_name='orders', key=['id'],
                   data=[{'id': 1, 'name': 'new'}, {'id': 3, 'name': 'new'}],
                   delete_mode=mode, delete_mark_field='deleted',
-                  merged_on_field='merged_on', use_safe_border=True) as merge:
+                  merged_on_field='merged_on', use_safe_border=True, force_update=force_update) as merge:
         with patch.object(tracker, 'safe_boundary', return_value=border):
             result = merge.exec()
         assert result.updated_row_count == result.deleted_row_count == 0
@@ -78,7 +103,7 @@ def test_inline_safe_border_protects_newer_and_equal_rows(engine, tracker, mode)
     with _dbmerge(engine, tracker=tracker, table_name='orders', key=['id'],
                   data=[{'id': 1, 'name': 'new'}], delete_mode=mode,
                   delete_mark_field='deleted', merged_on_field='merged_on',
-                  use_safe_border=True) as merge:
+                  use_safe_border=True, force_update=force_update) as merge:
         with patch.object(tracker, 'safe_boundary', return_value=border):
             result = merge.exec()
         assert result.updated_row_count == 1
@@ -117,6 +142,59 @@ def test_inline_lease_scopes_are_independent(engine, tracker):
                         merge.exec()
     finally:
         lease.release(name)
+
+
+@pytest.mark.parametrize('steps', [True, False])
+@pytest.mark.parametrize('phase', ['updated', 'inserted', 'mark', 'delete'])
+def test_lost_lease_rolls_back_target_phase(engine, tracker, monkeypatch, phase, steps):
+    from dbmerge import LeaseLost
+
+    options = dict(table_name='orders', key=['id'], delete_mark_field='deleted')
+    with _dbmerge(engine, **options, data=_rows()) as seed:
+        seed.exec()
+        table = seed.table
+    lease = tracker._get_lease()
+    monkeypatch.setattr(lease, '_ensure_heartbeat', lambda: None)
+    mode = phase if phase in ('mark', 'delete') else 'no'
+    with tracker.lease('test') as handle, _dbmerge(
+            engine, **options, data=[dict(id=1, name='b'), dict(id=3, name='c')],
+            delete_mode=mode, commit_all_steps=steps) as merge:
+        commit = merge._commit_target_changes
+        counter = 'deleted_row_count' if mode != 'no' else f'{phase}_row_count'
+
+        def lose_before_commit():
+            if getattr(merge, counter) == 1:
+                # Change the token only at the commit boundary. An earlier change
+                # can block the next phase's independent check on SQL Server.
+                merge.conn.execute(update(tracker.table).where(lease._row_condition(handle.name))
+                                   .values(scope='replacement'))
+            commit()
+
+        monkeypatch.setattr(merge, '_commit_target_changes', lose_before_commit)
+        with pytest.raises(LeaseLost, match='before committing'):
+            tracker.exec_merge(merge, lease_handle=handle)
+    expected = [(1, 'b' if steps and phase != 'updated' else 'a'), (2, 'a')]
+    if steps and mode != 'no':
+        expected.append((3, 'c'))
+    with engine.connect() as conn:
+        rows = conn.execute(select(table).order_by(table.c.id)).all()
+        assert [(r.id, r.name) for r in rows] == expected
+        assert not any(r.deleted for r in rows)
+
+
+def test_remote_lease_does_not_write_to_destination_journal(tmp_path):
+    source = create_engine(f'sqlite:///{tmp_path}/journal.db', hide_parameters=True)
+    target = create_engine(f'sqlite:///{tmp_path}/dest.db')
+    try:
+        with MergeTracker(source) as tracker, tracker.lease('remote') as handle:
+            assert tracker.heartbeat_engine.hide_parameters is True
+            assert tracker.heartbeat_engine.pool is not source.pool
+            with dbmerge(target, 'orders', _rows(), key=['id']) as merge:
+                _, result = tracker.exec_merge(merge, lease_handle=handle)
+                assert result.inserted_row_count == 2
+    finally:
+        source.dispose()
+        target.dispose()
 
 
 def test_inline_lost_lease_prevents_target_writes(engine, tracker):
@@ -180,6 +258,144 @@ def test_borrowed_handle_is_not_released_and_old_acquisition_is_invalid(engine, 
         tracker.exec(lambda: 1, destination='orders', lease_options=LeaseOptions(),
                      lease_handle=lease.handle('borrowed'))
     lease.release('borrowed')
+
+
+def test_late_operation_cleanup_preserves_reacquisition_on_same_manager(engine, tracker, monkeypatch):
+    from dbmerge import LeaseLost
+    from dbmerge.tracking import _lease_name
+
+    lease = tracker._get_lease()
+    monkeypatch.setattr(lease, '_ensure_heartbeat', lambda: None)
+    name = _lease_name('', 'orders')
+    successor = None
+
+    def replace_expired_lease():
+        nonlocal successor
+        with engine.begin() as conn:
+            conn.execute(update(tracker.table).where(lease._row_condition(name))
+                         .values(heartbeat_at=datetime(2000, 1, 1)))
+        assert not lease.renew(name)
+        assert lease.acquire(name)
+        successor = lease.handle(name)
+
+    with pytest.raises(LeaseLost):
+        tracker.exec(replace_expired_lease, destination='orders', lease_options=LeaseOptions())
+    successor.check()  # The first operation's finally must not release the new token.
+    lease.release(name)
+
+
+@pytest.mark.parametrize('force_update', [False, True])
+def test_inline_merge_keeps_original_token_after_journal_start(engine, tracker, monkeypatch, force_update):
+    from dbmerge import LeaseLost
+    from dbmerge.tracking import _lease_name
+
+    lease = tracker._get_lease()
+    name = _lease_name(_schema(engine) or '', 'orders')
+    begin = tracker._begin
+    successor = None
+
+    def replace_after_begin(*args):
+        nonlocal successor
+        record = begin(*args)
+        lease.release(name)
+        successor = lease.acquire_handle(name)
+        return record
+
+    monkeypatch.setattr(tracker, '_begin', replace_after_begin)
+    with _dbmerge(engine, table_name='orders', data=_rows('original')[:1], key=['id']) as seed:
+        seed.exec()
+    with _dbmerge(engine, tracker=tracker, table_name='orders', data=_rows(), key=['id'],
+                  lease_options=LeaseOptions(), force_update=force_update) as merge:
+        with pytest.raises(LeaseLost):
+            merge.exec()
+        with engine.connect() as conn:
+            assert conn.execute(select(merge.table.c.id, merge.table.c.name)).all() == [(1, 'original')]
+    successor.check()
+    lease.release(name, token=successor.token)
+
+
+def test_progress_guard_uses_wall_clock_in_open_transaction(engine, tracker, monkeypatch):
+    if engine.dialect.name != 'postgresql':
+        pytest.skip('PostgreSQL transaction timestamp semantics')
+    from dbmerge import LeaseLost
+
+    lease = tracker._get_lease()
+    monkeypatch.setattr(lease, '_ensure_heartbeat', lambda: None)
+    with tracker.lease('progress') as handle:
+        with pytest.raises(LeaseLost), engine.begin() as conn:
+            # At transaction start this heartbeat was exactly on the inclusive TTL boundary.
+            # By the next statement it is stale. Rollback restores the real acquisition.
+            conn.execute(update(tracker.table).where(lease._row_condition(handle.name))
+                         .values(heartbeat_at=func.now() - timedelta(seconds=lease.ttl)))
+            handle.guard_progress(conn)
+
+
+def test_named_lease_across_writes_and_other_owners(engine, tracker):
+    from dbmerge import LeaseBusy, LeaseLost
+
+    prefix = 'load_%/sales:'
+    name = prefix + 'orders'
+    with MergeTracker(engine, table_name=tracker.table.name, schema=tracker.schema,
+                      heartbeat_ttl=tracker.heartbeat_ttl) as other:
+        with tracker.lease(name) as handle, other.lease(prefix + 'items'), other.lease('loadXX/sales:other'):
+            assert other.active_leases(prefix) == {name, prefix + 'items'}
+            assert tracker.active_leases(prefix) == other.active_leases(prefix)
+            with pytest.raises(LeaseBusy):
+                with other.lease(name, wait_lease=True, wait_timeout=0):
+                    pytest.fail('busy resource was acquired')
+            with pytest.raises(LeaseBusy):
+                with tracker.lease(name):
+                    pytest.fail('reentrant acquisition')
+            for row in _rows():
+                with _dbmerge(engine, table_name='orders', data=[row], key=['id']) as merge:
+                    _, result = tracker.exec_merge(merge, lease_handle=handle)
+                    assert result.inserted_row_count == 1
+            with engine.begin() as conn:
+                handle.guard_progress(conn)
+        assert other.active_leases() == set()
+        with other.lease(name) as new:
+            assert new.token != handle.token
+            with pytest.raises(LeaseLost):
+                handle.check()
+            with pytest.raises(LeaseLost), engine.begin() as conn:
+                handle.guard_progress(conn)
+            new.check()
+
+
+def test_named_lease_expiry_and_reacquisition(engine, tracker, monkeypatch):
+    from dbmerge import LeaseLost
+
+    lease = tracker._get_lease()
+    monkeypatch.setattr(lease, '_ensure_heartbeat', lambda: None)
+    with pytest.raises(LeaseLost):
+        with tracker.lease('job') as old:
+            with engine.begin() as conn:
+                conn.execute(update(tracker.table).where(lease._row_condition('job'))
+                             .values(heartbeat_at=datetime(2000, 1, 1)))
+            assert not tracker.active_leases()
+            assert not lease.renew('job')
+            new = lease.acquire_handle('job')
+            assert new.token != old.token
+    new.check()
+    lease.release('job', token=new.token)
+
+
+def test_named_lease_cleanup_and_validation(tracker):
+    for name in (None, ' ', 'x' * 250):
+        with pytest.raises(IncorrectParameter), tracker.lease(name):
+            pytest.fail('invalid key')
+    with pytest.raises(IncorrectParameter), tracker.lease('valid', wait_interval=0):
+        pytest.fail('invalid wait')
+    with pytest.raises(IncorrectParameter):
+        tracker.active_leases(None)
+    with pytest.raises(ValueError, match='abort'), tracker.lease('job'):
+        with pytest.raises(IncorrectParameter, match='active operation'):
+            tracker.close()
+        raise ValueError('abort')
+    assert tracker.active_leases() == set()
+    tracker.close()
+    with pytest.raises(IncorrectParameter), tracker.lease('job'):
+        pytest.fail('closed tracker')
 
 
 def test_borrowed_handle_rejects_other_storage(engine, tracker):

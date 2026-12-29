@@ -165,15 +165,13 @@ def insert_changed_rows(merge):
     join = and_(*(target.c[f] == source.c[f] for f in merge.key))
     if merge.delete_signal_field is not None:
         join = and_(join, merge._without_delete_signal(source))
-    changes = [differs(target.c[f], source.c[f]) for f in fields if f not in merge.skip_compare_fields]
     managed_mark = merge.delete_mark_field is not None and not merge.delete_mark_from_data
-    if managed_mark:
-        changes.append(target.c[merge.delete_mark_field].is_distinct_from(merge.delete_mark_active_value))
-    if not changes:
+    predicate = merge._update_predicate(target, source, fields, managed_mark, differs)
+    if predicate is None:
         merge.updated_row_count = 0
         merge.update_time = 0
         return
-    guard = [join, or_(*changes)]
+    guard = [join, predicate]
     if merge.update_condition is not None:
         guard.append(merge.update_condition)
     match = select(1).select_from(source).where(*guard).correlate(target).exists()

@@ -202,14 +202,60 @@ release the lease. Once it is lost or reacquired, an old handle raises `LeaseLos
   `setup`, `changes` and `rebuild` lease keys internally. Run one worker per mart
   by default; separate keys neither start parallel workers nor make overlapping
   writers safe.
-- Tracked merge writes get SQL ownership checks when the journal and target
-  share the engine or URL. With separate engines such as ClickHouse and
-  PostgreSQL, ownership checks are external and cannot atomically guard target
-  SQL. Use idempotent writes and do not assume leases give exactly-once delivery.
-- To coordinate custom work, use `Lease.acquire(name)` (returns a boolean) and
-  `lease.handle(name)` after a successful acquisition. Acquisition is not
-  reentrant. The owner releases the key or closes the lease; a handle only
-  refers to that acquisition.
+- When the journal and target share an engine or URL, DBMerge adds SQL ownership
+  predicates and checks/renews the same token **on the writer's connection before
+  each target commit**. Use a transactional connection, not AUTOCOMMIT. Prefer
+  the same Engine and an explicit journal schema: identical URLs do not guarantee
+  the same connection options or search path. The writer needs journal UPDATE rights.
+  On PostgreSQL the lease row is locked before testing expiry against wall time.
+  Losing the lease rolls back the current transaction, not previously committed
+  phases. Use `commit_all_steps=False` for one transaction covering all target DML;
+  constructor DDL is still separate. A check after commit can still report loss.
+- With different URLs such as ClickHouse and PostgreSQL, ownership checks are
+  external and cannot atomically guard destination writes. `tracker.exec()` also
+  cannot fence arbitrary SQL for you. Use idempotent writes: a lease does not
+  guarantee exactly-once delivery.
+
+### Named leases across multiple writes
+
+Use one named acquisition for a whole job, not one per page. All workers must
+share the same tracking table, resource naming convention and heartbeat TTL.
+Choose an application prefix that includes the target schema when appropriate.
+
+```python
+from dbmerge import DBMerge, MergeTracker
+
+with MergeTracker(engine) as tracker:
+    with tracker.lease('snapshot:public:orders') as handle:
+        for page in pages:
+            with DBMerge(engine, table_name='orders', key=['id'], data=page) as merge:
+                tracker.exec_merge(merge, lease_handle=handle)
+        with engine.begin() as conn:
+            handle.guard_progress(conn)
+            conn.execute(save_progress)
+```
+
+`tracker.lease(name)` uses an ordinary lease key (1–249 characters, not blank),
+not a destination-derived `LeaseOptions` key. It is non-reentrant. Busy acquisition
+raises `LeaseBusy`; optional `wait_lease`, `wait_timeout` and `wait_interval` work
+as for `LeaseOptions`. The context checks ownership on entry and normal exit,
+and releases only its own token, including on exceptions. It does not roll back
+previous commits. Use `handle.check()` between expensive steps. For custom SQL,
+add `handle.sql_condition()` to the write predicate yourself. Call
+`handle.guard_progress(conn)` in the **same journal database and transaction**
+as the progress update; let `LeaseLost` roll the transaction back.
+
+`tracker.active_leases(prefix='snapshot:public:')` returns a set of full logical
+names across owners, without the internal `lease:` marker. Prefix matching is
+literal and case-sensitive. This includes ordinary execution leases but excludes
+mart leases. It uses the reading tracker's TTL: the result is a snapshot, not an
+ownership check. Close the tracker only after leaving its lease contexts.
+
+For direct `Lease` users, `lease.ensure(name)` prepares the row, then
+`handle = lease.acquire_handle(name)` returns `None` if busy. Release a successful
+acquisition in `finally` with `lease.release(name, token=handle.token)`.
+`acquire(name)` still returns a boolean; unqualified `release(name)` releases
+the **current** local acquisition, not necessarily the caller's original one.
 
 For concurrent writes to the same target, [safe-border protection](DOCUMENTATION.md#protecting-newer-target-rows)
 can skip updates and marks on newer rows. It does not guard missing-key inserts

@@ -26,7 +26,7 @@ from sqlalchemy import exists, func, insert, literal_column, or_, select, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
-from .tracking import _coerce_datetime, _now_expr, _heartbeat_engine
+from .tracking import _now_expr, _heartbeat_engine
 from .dbmerge import IncorrectParameter, logger
 from ._validation import validate_interval
 
@@ -38,6 +38,27 @@ LEASE_JOIN_TIMEOUT = 30.0
 LEASE_PREFIX = "lease:"
 MART_LEASE_PREFIX = "mart-lease:"
 _DEFAULT_LEASE_OPTIONS = object()
+
+
+def _lease_clock(engine):
+    # PostgreSQL CURRENT_TIMESTAMP is fixed at transaction start.
+    return func.clock_timestamp() if engine.dialect.name == 'postgresql' else _now_expr(engine)
+
+
+def _lease_cutoff(engine, ttl):
+    dialect = engine.dialect.name
+    now = _lease_clock(engine)
+    if dialect == 'sqlite':
+        cutoff = func.datetime('now', f'-{ttl} seconds')
+    elif dialect in ('mysql', 'mariadb'):
+        cutoff = func.timestampadd(literal_column('MICROSECOND'), -int(ttl * 1000000), now)
+    elif dialect == 'mssql':
+        cutoff = func.dateadd(literal_column('millisecond'), -int(ttl * 1000), now)
+    elif dialect == 'oracle':
+        cutoff = now - func.numtodsinterval(ttl, 'SECOND')
+    else:
+        cutoff = now - timedelta(seconds=ttl)
+    return cutoff
 
 
 def _retry_lease_deadlock(engine: Engine, operation):
@@ -102,15 +123,8 @@ class LeaseHandle:
 
     def guard_progress(self, conn):
         """Check/renew this exact acquisition in the progress transaction."""
-        lease = self._lease
-        t = lease.table
-        now = _coerce_datetime(conn.scalar(select(_now_expr(lease.engine))))
-        result = conn.execute(update(t).where(
-            lease._row_condition(self.name), t.c.owner == lease.owner,
-            lease._token_condition(self.token),
-            t.c.heartbeat_at >= now - timedelta(seconds=lease.ttl)).values(heartbeat_at=now))
-        if not result.rowcount:
-            raise LeaseLost('Lease lost before committing mart progress')
+        if not self._lease._renew_in_transaction(conn, self.name, self.token):
+            raise LeaseLost('Lease lost before committing progress')
 
 
 def validate_lease_arguments(lease_options, lease_handle, tracker):
@@ -211,27 +225,32 @@ class Lease:
 
     def acquire(self, name: str) -> bool:
         """Nonreentrant acquisition. Use renew() explicitly to extend an existing hold."""
+        return self.acquire_handle(name) is not None
+
+    def acquire_handle(self, name: str) -> LeaseHandle | None:
+        """Acquire and capture this generation under the same lock; None means busy."""
         with self._lock:
             if self._closed.is_set():
                 raise IncorrectParameter("Cannot acquire a closed lease")
             if name in self._held:
-                return False
+                return None
             token = self._new_token(name)
             if _retry_lease_deadlock(self.engine, lambda: self._try_acquire(name, token)):
                 self._held.add(name)
                 self._tokens[name] = token
                 self._ensure_heartbeat()
-                return True
-            return False
+                return LeaseHandle(self, name, token)
+            return None
 
     def _try_acquire(self, name: str, token: str) -> bool:
         t = self.table
         with self.engine.begin() as conn:
-            now = _coerce_datetime(conn.scalar(select(_now_expr(self.engine))))
+            self._lock_row(conn, name)
             result = conn.execute(update(t).where(
                 self._row_condition(name),
-                or_(t.c.owner.is_(None), t.c.heartbeat_at < now - timedelta(seconds=self.ttl)))
-                .values(owner=self.owner, heartbeat_at=now, **self._acquisition_values(name, token)))
+                or_(t.c.owner.is_(None), t.c.heartbeat_at < _lease_cutoff(self.engine, self.ttl)))
+                .values(owner=self.owner, heartbeat_at=_lease_clock(self.engine),
+                        **self._acquisition_values(name, token)))
             return bool(result.rowcount)
 
     def handle(self, name: str) -> LeaseHandle:
@@ -243,26 +262,44 @@ class Lease:
             handle.check()
             return handle
 
+    def _lock_row(self, conn, name):
+        # PostgreSQL can evaluate an UPDATE predicate before waiting for the row.
+        # Finish that wait before evaluating the server-side expiry predicate.
+        if self.engine.dialect.name == 'postgresql':
+            conn.execute(select(self.table.c.id).where(self._row_condition(name)).with_for_update()).close()
+
+    def _renew_in_transaction(self, conn, name, token):
+        self._lock_row(conn, name)
+        t = self.table
+        result = conn.execute(update(t).where(
+            self._row_condition(name), t.c.owner == self.owner, self._token_condition(token),
+            t.c.heartbeat_at >= _lease_cutoff(self.engine, self.ttl))
+            .values(heartbeat_at=_lease_clock(self.engine)))
+        return bool(result.rowcount)
+
     def renew(self, name: str) -> bool:
         """Extend a fresh hold; never resurrect an expired or replaced hold."""
         with self._lock:
             if self._closed.is_set() or name not in self._held:
                 return False
-            t = self.table
-            with self.heartbeat_engine.begin() as conn:
-                now = _coerce_datetime(conn.scalar(select(_now_expr(self.heartbeat_engine))))
-                result = conn.execute(update(t).where(
-                    self._row_condition(name), t.c.owner == self.owner,
-                    self._token_condition(self._tokens.get(name)),
-                    t.c.heartbeat_at >= now - timedelta(seconds=self.ttl))
-                    .values(heartbeat_at=now))
-            if not result.rowcount:
-                self._held.discard(name)
-            return bool(result.rowcount)
-
-    def release(self, name: str) -> None:
-        """Release this acquisition without freeing a newer holder's lease."""
+            token = self._tokens[name]
+        # A writer committing progress may hold this row. Never wait with the
+        # manager mutex held, or a writer checking local state can deadlock.
+        with self.heartbeat_engine.begin() as conn:
+            renewed = self._renew_in_transaction(conn, name, token)
         with self._lock:
+            if self._tokens.get(name) != token:
+                return False
+            if not renewed:
+                self._held.discard(name)
+            return renewed
+
+    def release(self, name: str, *, token: str | None = None) -> None:
+        """Release the current local hold, or only the specified acquisition if given."""
+        with self._lock:
+            # A failed renew may have let another thread reacquire on this same manager.
+            if token is not None and self._tokens.get(name) != token:
+                return
             self._held.discard(name)
             token = self._tokens.pop(name, None)
         if token is None:
@@ -286,8 +323,7 @@ class Lease:
                 return False
         t = self.table
         with self.heartbeat_engine.connect() as conn:
-            now = _coerce_datetime(conn.scalar(select(_now_expr(self.engine))))
-            cutoff = now - timedelta(seconds=self.ttl)
+            cutoff = _lease_cutoff(self.engine, self.ttl)
             found = conn.scalar(
                 select(t.c.id).where(self._row_condition(name),
                                      t.c.owner == self.owner,
@@ -297,20 +333,7 @@ class Lease:
 
     def sql_condition(self, name: str, *, token: str | None = None):
         """Statement-time ownership predicate, only for SQL executed in this database."""
-        dialect = self.engine.dialect.name
-        now = _now_expr(self.engine)
-        if dialect == 'postgresql':
-            now = func.clock_timestamp()
-        if dialect == 'sqlite':
-            cutoff = func.datetime('now', f'-{self.ttl} seconds')
-        elif dialect in ('mysql', 'mariadb'):
-            cutoff = func.timestampadd(literal_column('MICROSECOND'), -int(self.ttl * 1000000), now)
-        elif dialect == 'mssql':
-            cutoff = func.dateadd(literal_column('millisecond'), -int(self.ttl * 1000), now)
-        elif dialect == 'oracle':
-            cutoff = now - func.numtodsinterval(self.ttl, 'SECOND')
-        else:
-            cutoff = now - timedelta(seconds=self.ttl)
+        cutoff = _lease_cutoff(self.engine, self.ttl)
         t = self.table
         return exists().where(self._row_condition(name), t.c.owner == self.owner,
                               self._token_condition(token or self._tokens.get(name)),

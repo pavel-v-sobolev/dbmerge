@@ -46,7 +46,8 @@ Supported: PostgreSQL, MySQL/MariaDB, SQLite, MS SQL Server, CockroachDB, DuckDB
 | `delete_mark_values` | `{'col': value}` written on a row when it is marked deleted, in addition to the flag (e.g. a load id). Requires `delete_mode='mark'`. |
 | `skip_update_fields` | Columns written on insert only, never on update — and therefore never compared either. |
 | `skip_compare_fields` | Columns written but never compared: they do not cause an update on their own, but are written when the row is updated for another reason. For a column that changes on every load (a load id) and would otherwise make every row look modified. |
-| `data_types` | `{'col': SQLAlchemyType()}` used when creating tables/columns. |
+| `force_update` | Keyword-only bool, default `False`. Update eligible key matches without comparing values, refreshing `merged_on_field` even for an identical batch. Never bypasses `skip_update_fields`, delete signals, update predicates, safe borders or lease checks. |
+| `data_types` | `{'col': SQLAlchemyType()}` declares target columns even when absent from input. Omitted fields are not compared or written. Existing types are preserved; delete signals stay staging-only. |
 | `schema` / `temp_schema` | Target and staging schema. `schema` is **required** for MySQL/MariaDB (set it to the database name). |
 | `can_create_table` / `can_create_columns` / `can_create_schemas` | All default to `True`. Set to `False` in production against a migration-managed schema. |
 | `dry_run` | Stage input and predict row changes and target DDL without writing to the target. No tracking or leases. Inspect `result.schema_plan.blocked_reason` before interpreting counts. |

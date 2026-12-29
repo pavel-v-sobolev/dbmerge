@@ -4,6 +4,20 @@ All notable changes to DBMerge. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+### Changed
+- PostgreSQL, CockroachDB, SQLite, DuckDB and SQL Server now update directly from staging (`UPDATE ... FROM`), as do MySQL and MariaDB via multi-table `UPDATE`. Oracle keeps its correlated update and ClickHouse inserts replacement rows.
+- `data_types` now declares target columns even if omitted from the source. This can create additional columns on CREATE or ALTER. Remove unused declarations to keep the previous schema. Omitted values are not supplied to INSERT or UPDATE; delete signals stay staging-only.
+
+### Added
+- `DBMerge(..., force_update=True)` updates eligible matching rows without comparing values, including timestamp-only updates for repeated keys. Disabled by default.
+- `MergeTracker.lease(name)` holds a named resource across multiple operations. `active_leases(prefix)` lists live ordinary lease names across owners. See [named leases](TRACKING_AND_MARTS.md#named-leases-across-multiple-writes).
+- `Lease.acquire_handle(name)` captures a specific acquisition; `Lease.release(name, token=...)` releases only that generation.
+
+### Fixed
+- PostgreSQL updates now apply value and version predicates directly to the target, so READ COMMITTED can recheck a row after waiting for a concurrent writer.
+- Local leased merges verify ownership in the target transaction before committing. PostgreSQL lease renewals and progress guards check expiry after locking the lease row. Independent heartbeat engines preserve `hide_parameters`.
+- Late cleanup of a tracked operation no longer releases a successor acquired on the same lease manager after expiry. PostgreSQL progress checks use the wall clock even inside a long transaction.
+
 ## [2.11.0] - 2026-12-20
 
 ### Added
