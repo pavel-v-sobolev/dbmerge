@@ -51,7 +51,7 @@ Select a database for general compatibility notes or a driver for details on its
 
 ### CockroachDB
 
-- Staging uses a regular table. `exec(commit_all_steps=False)` groups the data writes into one transaction, not the DDL. In a single-node benchmark of 200,000 inserted rows, this took about 6 s versus 16 s with step commits; the update phase showed no difference.
+- Staging uses a regular table. `commit_all_steps=False` groups the data writes into one transaction, not the DDL. In a single-node benchmark of 200,000 inserted rows, this took about 6 s versus 16 s with step commits; the update phase showed no difference.
 - Under the default `SERIALIZABLE` isolation level, a merge can encounter a retryable serialization error (`SQLSTATE 40001`). When DBMerge owns the connection, it retries the whole merge with a fresh connection and staging table (`retry_count=None`: five retries; `0`: disabled). Earlier commits remain in place when step commits are enabled. The tests also exercise `READ COMMITTED`.
 - `COPY` does not enforce column limits in the same way as `INSERT`: a value can be truncated to `VARCHAR(n)` or `CHAR(n)`, and `DECIMAL(p,s)` values can retain extra digits or exceed the declared precision. This was checked on CockroachDB 24.3 and 26.3. If you rely on the validation or rounding of regular inserts, use `exec(bulk_load=False)`.
 

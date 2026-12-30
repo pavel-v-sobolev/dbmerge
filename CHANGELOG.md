@@ -4,8 +4,10 @@ All notable changes to DBMerge. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## [2.12.0] - 2026-12-30
+
 ### Changed
-- `commit_all_steps` now defaults to `False`: DBMerge commits transactional data changes together. Pass `True` for the previous per-phase commits. DDL and ClickHouse writes are not made atomic.
+- `DBMerge(..., commit_all_steps=False)` is now the default: DBMerge commits transactional data changes together. Pass `True` for the previous per-phase commits. The constructor requires a boolean; omit the argument instead of passing `None`. DDL and ClickHouse writes are not made atomic.
 - PostgreSQL, CockroachDB, SQLite, DuckDB and SQL Server now update directly from staging (`UPDATE ... FROM`), as do MySQL and MariaDB via multi-table `UPDATE`. Oracle keeps its correlated update and ClickHouse inserts replacement rows.
 - `data_types` now declares target columns even if omitted from the source. This can create additional columns on CREATE or ALTER. Remove unused declarations to keep the previous schema. Omitted values are not supplied to INSERT or UPDATE; delete signals stay staging-only.
 
@@ -16,6 +18,7 @@ All notable changes to DBMerge. The format follows [Keep a Changelog](https://ke
 - `Lease.acquire_handle(name)` captures a specific acquisition; `Lease.release(name, token=...)` releases only that generation.
 
 ### Fixed
+- External transactions accept explicit `commit_all_steps=False` and reject `True`. The caller still controls commit and rollback.
 - PostgreSQL updates now apply value and version predicates directly to the target, so READ COMMITTED can recheck a row after waiting for a concurrent writer.
 - Local leased merges verify ownership in the target transaction before committing. PostgreSQL lease renewals and progress guards check expiry after locking the lease row. Independent heartbeat engines preserve `hide_parameters`.
 - Late cleanup of a tracked operation no longer releases a successor acquired on the same lease manager after expiry. PostgreSQL progress checks use the wall clock even inside a long transaction.

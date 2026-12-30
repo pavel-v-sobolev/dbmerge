@@ -289,7 +289,7 @@ class DBMerge:
                  can_create_table: bool = True,
                  can_create_columns: bool = True,
                  can_create_schemas: bool = True,
-                 commit_all_steps: bool | None = None,
+                 commit_all_steps: bool = False,
                  chunk_size: int | None = None,
                  bulk_load: bool = True,
                  tracker: MergeTracker | None = None,
@@ -401,7 +401,10 @@ class DBMerge:
             can_create_table (bool, optional): Allows the module to automatically create the target table if it does not exist (default is True).
             can_create_columns (bool, optional): Allows the module to append missing columns to the target table (default is True).
             can_create_schemas (bool, optional): Allows the module to automatically create target and temp schema if they don't exist (default is True).
-            commit_all_steps (bool, optional): Default commit_all_steps for exec() (default False). See exec().
+            commit_all_steps (bool, optional): Commit the staging load and each target phase separately (True)
+                or commit all data changes together (default False). Schema changes commit separately when
+                DBMerge manages the transaction. External transactions require False and remain under caller
+                control. Has no effect on ClickHouse.
             retry_count (int, optional): Extra attempts: None uses the dialect policy, 0 disables retries.
             chunk_size (int | None, optional): Default chunk_size for exec() (default None). See exec().
             bulk_load (bool, optional): Default bulk_load for exec() (default True). See exec().
@@ -515,7 +518,7 @@ class DBMerge:
 
             # Execution defaults (see exec). A merge run through MergeTracker has no place to pass
             # these to exec, so they are set here and exec() falls back to them unless overridden.
-            self._commit_all_steps = False if commit_all_steps is None else commit_all_steps
+            self._commit_all_steps = commit_all_steps
             self._chunk_size = chunk_size
             self._bulk_load = bulk_load
 
@@ -878,7 +881,8 @@ class DBMerge:
 
     def exec(self, delete_condition: ColumnElement=None, source_condition: ColumnElement=None,
              update_condition: ColumnElement=None, insert_condition: ColumnElement=None,
-             commit_all_steps: bool | None = None, chunk_size: int | None = None,
+             commit_all_steps: bool | None = None,  # Kept for backward compatibility; prefer the constructor.
+             chunk_size: int | None = None,
              bulk_load: bool | None = None, *, retry_count: int | None = None) -> mergeResult:
         """
         Run the merge and return its statistics. Open a new instance to run again
@@ -918,11 +922,6 @@ class DBMerge:
                     g = merge.table.alias()
                     guard = ~exists().where((g.c['category'] == merge.temp_table.c['category']) & (g.c['locked'] == True))
                     merge.exec(insert_condition=guard)
-            commit_all_steps (bool, optional): If True, every step (temp insert, target insert, update, delete) is committed
-                immediately; if False, a single commit is issued after all steps complete successfully. None (default) takes
-                the value given to the constructor. Must be a real boolean: a string such as 'false' is rejected instead of
-                being treated as truthy. When DBMerge manages the transaction, schema changes commit separately.
-                Omit this option in an external transaction. Has no effect on ClickHouse.
             retry_count (int, optional): Extra attempts after the first. None inherits the constructor
                 setting (CockroachDB: 5 serialization retries; ClickHouse: 3 full merge transport retries;
                 otherwise 0). Zero disables DBMerge retries.
@@ -971,15 +970,14 @@ class DBMerge:
 
         # Explicit execution arguments override the defaults supplied at construction.
         self.retry_count = self._retry_count if retry_count is None else self._resolve_retry_count(retry_count)
+        if commit_all_steps is None:
+            commit_all_steps = self._commit_all_steps
         if self._external_transaction:
-            if commit_all_steps is not None:
-                raise IncorrectParameter('commit_all_steps is not supported in an external transaction')
+            if commit_all_steps is True:
+                raise IncorrectParameter('commit_all_steps=True is not supported in an external transaction')
             if (not self._merge_savepoint.is_active
                     or self.conn.get_nested_transaction() is not self._merge_savepoint):
                 raise IncorrectParameter('Keep the external transaction open and unchanged until DBMerge finishes')
-            commit_all_steps = False
-        elif commit_all_steps is None:
-            commit_all_steps = self._commit_all_steps
         if chunk_size is None:
             chunk_size = self._chunk_size
         if bulk_load is None:
@@ -1722,8 +1720,8 @@ class DBMerge:
         # SQLite has run BEGIN. Releasing a savepoint in that state would commit the merge.
         if dialect_name == 'sqlite' and not getattr(dbapi_connection, 'in_transaction', False):
             raise IncorrectParameter('An external SQLite transaction requires an actual BEGIN before DBMerge')
-        if commit_all_steps is not None:
-            raise IncorrectParameter('commit_all_steps is not supported in an external transaction')
+        if commit_all_steps is True:
+            raise IncorrectParameter('commit_all_steps=True is not supported in an external transaction')
 
     def _validate_init_params(self, engine, con, table_name, data, delete_mode, delete_mark_field, delete_signal_field,
                               delete_mark_values, merged_on_field, inserted_on_field,
@@ -1815,8 +1813,8 @@ class DBMerge:
                 raise IncorrectParameter(f'"{name}" must be a boolean, got {type(value).__name__}.')
 
         # execution defaults
-        if commit_all_steps is not None and not isinstance(commit_all_steps, bool):
-            raise IncorrectParameter('"commit_all_steps" must be a boolean or None.')
+        if not isinstance(commit_all_steps, bool):
+            raise IncorrectParameter('"commit_all_steps" must be a boolean.')
         if not isinstance(bulk_load, bool):
             raise IncorrectParameter(f'"bulk_load" must be a boolean, got {type(bulk_load).__name__}.')
         if chunk_size is not None:

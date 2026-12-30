@@ -81,7 +81,8 @@ Supply exactly one input: `data`, `source_table_name`, or `source_query`.
 - **`can_create_table`** *(bool, optional)*: Defaults to `True`. Allows the module to automatically create the target table if it does not exist.
 - **`can_create_columns`** *(bool, optional)*: Defaults to `True`. Allows the module to append missing columns to the target table.
 - **`can_create_schemas`** *(bool, optional)*: Defaults to `True`. Allows the module to automatically create the target schema in the database if it does not exist.
-- **`commit_all_steps`**, **`chunk_size`**, **`bulk_load`**: Constructor defaults for [`exec()`](#execution-exec). For each option, an explicit execution value overrides the constructor; `None` uses the constructor setting. The constructor defaults are `False`, `None` (select the backend/loader default), and `True`, respectively.
+- **`commit_all_steps`** *(bool, default `False`)*: When DBMerge manages the transaction, it commits all data changes together by default. Set `True` to commit the staging load and each target phase separately. Schema changes commit separately in either mode. This option has no effect on ClickHouse.
+- **`chunk_size`**, **`bulk_load`**: Constructor defaults for [`exec()`](#execution-exec). An explicit execution value overrides the constructor; `None` uses the constructor setting. The constructor defaults are `None` (select the backend/loader default) and `True`, respectively.
 - **`retry_count`**: Additional attempts after the first, not the total number of attempts. `None` selects the backend policy described below; `0` disables DBMerge retries, not retries internal to a driver.
 - **`dry_run`** *(bool, keyword-only)*: Defaults to `False`. Report planned target schema changes and count candidate rows without writing to the target. Staging is still created and loaded. See [Previewing a merge](#previewing-a-merge).
 - **`returning`** *(`None` | `'keys'` | `'rows'`, keyword-only)*: Defaults to `None`. Collect affected rows or their merge keys in `result.changes`. In a dry run, these are candidates. See [Returning affected rows](#returning-affected-rows).
@@ -91,7 +92,7 @@ Supply exactly one input: `data`, `source_table_name`, or `source_query`.
 `con=engine` is equivalent to `engine=engine`. If `con` is an open synchronous SQLAlchemy `Connection`, DBMerge uses that session for metadata, staging, and writes. It does not close or replace the connection. Keep it open and do not run unrelated work on it or change its transaction until the merge context exits.
 
 - **No active transaction when constructing `DBMerge`:** DBMerge manages its transactions on that connection, including `commit_all_steps`. Use this to access session-local objects such as a temporary source table that survives a commit.
-- **Active transaction when constructing `DBMerge`:** You own the transaction, even if a previous statement opened it implicitly. This mode is supported on **PostgreSQL and SQLite**, without `AUTOCOMMIT`, and requires an existing target. DBMerge does not create target schemas, tables or columns in this mode. It uses a savepoint for its staging and writes, releases it on success, and rolls it back if the merge fails or the context exits without executing. Your outer transaction still needs a commit or rollback. Omit `commit_all_steps` in both the constructor and `exec()`; neither `True` nor `False` applies.
+- **Active transaction when constructing `DBMerge`:** You own the transaction, even if a previous statement opened it implicitly. This mode is supported on **PostgreSQL and SQLite**, without `AUTOCOMMIT`, and requires an existing target. DBMerge does not create target schemas, tables or columns in this mode. It uses a savepoint for its staging and writes, releases it on success, and rolls it back if the merge fails or the context exits without executing. Your outer transaction still needs a commit or rollback. Leave `commit_all_steps` at `False`. Setting it to `True` raises `IncorrectParameter`.
 
 ```python
 with (
@@ -201,11 +202,6 @@ with DBMerge(data=data, engine=engine, table_name="YourTable") as merge:
   - ClickHouse defaults to three retries shared across all data phases. After a transport error, including a lost target response, DBMerge recreates staging, re-reads the source and repeats update, insert and delete/mark. Earlier writes are not rolled back. Unchanged rows are normally skipped; `force_update=True` can write extra versions and advance timestamps. Set `retry_count=0` if replay is unsafe. Counts and timings reflect only the last successful attempt. `MergeTracker` also reports a change when an earlier attempt may have written to the target.
   - Base delays double from 5 s up to 60 s for ClickHouse and from 50 ms up to 1 s for CockroachDB. Random jitter of ±20% applies after capping. DBMerge logs `WARNING` before each retry (table, phase, exception type, retry number and delay) and one `ERROR` when a retryable failure exhausts the budget, then re-raises the original exception.
   - Other dialects and borrowed SQLAlchemy connections default to zero and reject positive counts. Negative counts, booleans and non-integers are invalid.
-- **`commit_all_steps`** *(bool | None, optional)*: `None` uses the constructor setting (normally `False`). If `True`, the staging load and each target phase commit separately. If `False`, a transactional backend commits the data once after all phases complete. Pass a boolean, not a string such as `'false'`.
-
-  It applies to the **data only**, and only when DBMerge manages the transaction. In that case, schema changes — creating the target table, adding columns, creating and dropping the staging table — commit separately, so `commit_all_steps=False` does not make them roll back with the data.
-
-  It has no effect on ClickHouse, which has no transactions: every statement there is final as soon as it runs.
 - **`chunk_size`** *(int, optional)*: Defaults to `10000`; to `100000` for the bulk copy of mssql-python, where every chunk opens a connection of its own; and to `1000000` on ClickHouse, where every insert creates a new part of the table and small ones are costly. Defines the batch size when inserting raw data (from lists of dicts, dicts of lists or Pandas/Polars DataFrames) into the temporary table to avoid memory/query-size limits. Must be a positive integer.
 - **`bulk_load`** *(bool, optional)*: Defaults to `True`. Loads the staging table in bulk where the database and its driver allow it — `COPY FROM STDIN` on PostgreSQL and CockroachDB, bulk copy with mssql-python, `fast_executemany` with pyodbc, Arrow on DuckDB — instead of SQLAlchemy's row by row `INSERT`. The values stored are the same either way — except on CockroachDB, whose COPY does not apply the limits of column types (see [CockroachDB](COMPATIBILITY.md#cockroachdb)); `False` turns it off. ClickHouse always loads in bulk. See [Bulk Staging Load](COMPATIBILITY.md#bulk-staging-load) for each driver, the speed-ups, and the data that still goes row by row.
 
@@ -627,7 +623,7 @@ Automatic DDL is a convenience for development and ad-hoc loads. For production,
 
 ### 3. Choose when changes are committed
 
-When DBMerge manages the transaction, `exec()` defaults to `commit_all_steps=False`: staging load, update, insert and delete/mark share one data commit. Choose `True` to commit each phase separately and release locks earlier.
+When DBMerge manages the transaction, the constructor defaults to `commit_all_steps=False`: staging load, update, insert and delete/mark share one data commit. Choose `True` to commit each phase separately and release locks earlier.
 
 This setting controls data commits only. When DBMerge manages the transaction, creating or altering the target and creating or dropping the staging table are separate from the data transaction. With `commit_all_steps=False`, the data changes commit together on a transactional backend, but schema changes do not roll back with them.
 
@@ -636,8 +632,8 @@ The order is update → insert → delete. If a phase fails, DBMerge attempts to
 To commit the data changes together on a transactional backend:
 
 ```python
-with DBMerge(engine=engine, data=data, table_name="Facts", delete_mode='delete') as merge:
-    result = merge.exec(commit_all_steps=False)
+with DBMerge(engine=engine, data=data, table_name="Facts", delete_mode='delete', commit_all_steps=False) as merge:
+    result = merge.exec()
 ```
 
 A failure before the data commit rolls back the transactional data changes, not DDL. A later failure (for example, publishing the tracking journal) cannot undo a completed data commit. A single transaction can hold locks longer; even with step commits, each bulk phase may still be one large statement. `commit_all_steps=False` does not make ClickHouse merges atomic.

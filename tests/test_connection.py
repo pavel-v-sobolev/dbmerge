@@ -120,10 +120,14 @@ def test_sqlite_external_transaction_leaves_commit_to_caller(sqlite_engine, comm
         conn.exec_driver_sql('BEGIN')
         transaction = conn.get_transaction()
         # The merge is the first writer; explicit BEGIN must still enclose its savepoint.
-        with DBMerge(con=conn, table_name='target', data=[{'id': 1}]) as merge:
+        with pytest.raises(IncorrectParameter, match='commit_all_steps'):
+            DBMerge(con=conn, table_name='target', data=[{'id': 1}], commit_all_steps=True)
+        with DBMerge(con=conn, table_name='target', data=[{'id': 1}], commit_all_steps=False) as merge:
             stage = merge.temp_table.name
             assert merge.conn is conn
-            assert merge.exec().inserted_row_count == 1
+            with pytest.raises(IncorrectParameter, match='commit_all_steps'):
+                merge.exec(commit_all_steps=True)
+            assert merge.exec(commit_all_steps=False).inserted_row_count == 1
         assert conn.get_transaction() is transaction and transaction.is_active
         assert conn.get_nested_transaction() is None
         assert not inspect(conn).has_table(stage)
@@ -228,7 +232,7 @@ def test_external_transaction_keeps_merge_and_neighbor_writes_together(engine_na
             conn.exec_driver_sql(f'INSERT INTO {target} VALUES (1)')
             conn.exec_driver_sql('CREATE TEMP TABLE incoming (id integer PRIMARY KEY) ON COMMIT DROP')
             conn.exec_driver_sql('INSERT INTO incoming VALUES (2)')
-            with DBMerge(con=conn, table_name=target, source_table_name='incoming') as merge:
+            with DBMerge(con=conn, table_name=target, source_table_name='incoming', commit_all_steps=False) as merge:
                 stage = merge.temp_table.name
                 assert merge.exec().inserted_row_count == 1
             assert conn.get_transaction() is transaction and transaction.is_active
@@ -259,16 +263,15 @@ def test_external_transaction_failure_and_validation_leave_caller_work(engine_na
             DBMerge(con=conn, table_name='target', data=[{'id': 1, 'extra': 1}])
         assert conn.get_nested_transaction() is None
         data = [{'id': 1, 'qty': 20}, {'id': 2, 'qty': -1}]
-        for value in (True, False):
-            with pytest.raises(IncorrectParameter, match='commit_all_steps'):
-                DBMerge(con=conn, table_name='target', data=data, commit_all_steps=value)
+        with pytest.raises(IncorrectParameter, match='commit_all_steps'):
+            DBMerge(con=conn, table_name='target', data=data, commit_all_steps=True)
         # Drivers don't all use the same DB-API exception subclass for CHECK violations.
         with pytest.raises(DBAPIError) as error:
             with DBMerge(con=conn, table_name='target', data=data) as merge:
                 stage = merge.temp_table.name
                 with pytest.raises(IncorrectParameter, match='commit_all_steps'):
-                    merge.exec(commit_all_steps=False)
-                merge.exec(bulk_load=False)
+                    merge.exec(commit_all_steps=True)
+                merge.exec(commit_all_steps=False, bulk_load=False)
         original = error.value.orig
         if conn.dialect.driver == 'pg8000':
             sqlstate = original.args[0]['C']

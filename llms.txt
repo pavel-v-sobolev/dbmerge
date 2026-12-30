@@ -13,6 +13,7 @@ Since 2.9.2, new marts initialize their watermark without backfilling. Rebuild e
 
 Since 2.10.0, use `dry_run=True` to preview a merge and `returning="keys"` or `"rows"` to collect candidates or native DML results on supported backends.
 Since 2.11.0, use `delete_mode='signal'` with `delete_signal_field` to delete explicitly flagged keys in incremental batches without deleting keys absent from the source.
+Since 2.12.0, `DBMerge` defaults to `commit_all_steps=False` and `data_types` can create target columns absent from the source. Version 2.12.0 also adds `force_update`, `retry_count`, `MergeTracker.lease()` and `MergeTracker.active_leases()`.
 
 Supported: PostgreSQL, MySQL/MariaDB, SQLite, MS SQL Server, CockroachDB, DuckDB, ClickHouse, Oracle ([COMPATIBILITY.md](https://github.com/pavel-v-sobolev/dbmerge/blob/main/COMPATIBILITY.md) lists the drivers and versions). Oracle support has limitations — see [ORACLE.md](https://github.com/pavel-v-sobolev/dbmerge/blob/main/ORACLE.md).
 
@@ -33,7 +34,7 @@ Supported: PostgreSQL, MySQL/MariaDB, SQLite, MS SQL Server, CockroachDB, DuckDB
 | Parameter | Meaning |
 |---|---|
 | `engine` | SQLAlchemy `Engine` from `create_engine()`. For ClickHouse also a clickhouse-connect client. |
-| `con` | Keyword-only alternative to `engine`: SQLAlchemy `Engine` or open `Connection`. Prefer `engine=` for ordinary merges. DBMerge never closes a supplied connection. PostgreSQL and SQLite can merge into an existing target under a savepoint in the caller's transaction; SQLite must already have a real transaction in the driver (`conn.exec_driver_sql("BEGIN")` in legacy mode if nothing has started it). Omit `commit_all_steps`, tracker and leases, and commit or roll back yourself. With no active SQLAlchemy transaction, DBMerge manages transactions on the supplied connection. |
+| `con` | Keyword-only alternative to `engine`: SQLAlchemy `Engine` or open `Connection`. Prefer `engine=` for ordinary merges. DBMerge never closes a supplied connection. PostgreSQL and SQLite can merge into an existing target under a savepoint in the caller's transaction; SQLite must already have a real transaction in the driver (`conn.exec_driver_sql("BEGIN")` in legacy mode if nothing has started it). Leave `commit_all_steps` at `False`, omit tracker and leases, and commit or roll back yourself. With no active SQLAlchemy transaction, DBMerge manages transactions on the supplied connection. |
 | `table_name` | Target table. |
 | `data` | Python source rows. Supply exactly one of `data`, `source_table_name`, or `source_query`. All dict rows must have the same keys; DataFrame column names must be unique. |
 | `source_table_name` / `source_schema` | Read the source straight from a table or view instead of Python memory. |
@@ -54,7 +55,7 @@ Supported: PostgreSQL, MySQL/MariaDB, SQLite, MS SQL Server, CockroachDB, DuckDB
 | `returning` | `None` (default), `'keys'`, or `'rows'`. `result.changes` groups results into `inserted`, `updated` and `deleted` (including newly marked rows). A preview returns candidates; a real run returns native DML results on PostgreSQL, SQLite 3.35+, CockroachDB, DuckDB and SQL Server (without enabled DML triggers). |
 | `tracker` / `lease_options` / `lease_handle` / `use_safe_border` | Optional tracking and coordination. A lease needs a tracker; choose lease options or a borrowed handle, not both. Safe-border protection requires tracking, a timestamp `merged_on_field`, and `delete_mode='no'` or `'mark'`. |
 
-`exec(delete_condition=None, source_condition=None, update_condition=None, insert_condition=None, commit_all_steps=None, chunk_size=None, bulk_load=None, *, retry_count=None)` inherits execution defaults from the constructor (normally `commit_all_steps=False`, `bulk_load=True`). It returns a `mergeResult` with `total_row_count`, `inserted_row_count`, `updated_row_count`, `deleted_row_count`, `total_time`, `temp_insert_time`, `insert_time`, `update_time`, `delete_time`, `table_created`, `added_fields`. A busy configured lease or acquisition timeout raises `LeaseBusy`; lost ownership raises `LeaseLost`. A successful no-op still returns a result.
+`exec(delete_condition=None, source_condition=None, update_condition=None, insert_condition=None, chunk_size=None, bulk_load=None, *, retry_count=None)` inherits execution defaults from the constructor. It returns a `mergeResult` with `total_row_count`, `inserted_row_count`, `updated_row_count`, `deleted_row_count`, `total_time`, `temp_insert_time`, `insert_time`, `update_time`, `delete_time`, `table_created`, `added_fields`. A busy configured lease or acquisition timeout raises `LeaseBusy`; lost ownership raises `LeaseLost`. A successful no-op still returns a result.
 
 `table_created` / `added_fields` report the schema changes the merge made to the target table. `added_fields` is a `{column name: SQLAlchemy type}` mapping — the type each column was really created with, after any adjustment for the target engine. It covers only columns added to an already existing table, never the auto-managed timestamp/delete-flag columns, and stays empty with `can_create_columns=False`. Use them downstream: a dataset built incrementally from a `merged_on_field` watermark can not detect a new column by itself — adding a column moves no watermark — so `added_fields` is the signal to rebuild it in full.
 
@@ -143,7 +144,7 @@ with DBMerge(engine=engine, data=data, table_name="Facts", key=['id'],
              can_create_table=False, can_create_columns=False,
              data_types={'Name': String(100), 'Price': Numeric(12, 2),
                          'Ratio': Double(), 'Ts': DateTime(timezone=True)}) as merge:
-    result = merge.exec(commit_all_steps=False)  # one data transaction on transactional backends
+    result = merge.exec()  # one data transaction on transactional backends
 ```
 
 ## Design trade-offs to account for
